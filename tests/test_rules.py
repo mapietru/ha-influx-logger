@@ -9,6 +9,7 @@ from influx_logger.rules import (
     Sample,
     StateNumbers,
     build_tags,
+    entity_kind,
 )
 import pytest
 
@@ -169,7 +170,7 @@ def test_state_and_value():
     fields = [
         logger.on_sample(Sample(i + 1, s))[0].fields for i, s in enumerate(["on", "abc"])
     ]
-    assert fields == [{"state": "on", "value": 1.0}, {"state": "abc", "value": 2.0}]
+    assert fields == [{"state": "on", "value": 1.0}, {"state": "abc"}]
 
 
 def test_attributes():
@@ -184,9 +185,9 @@ def test_attributes():
     point = logger.on_sample(Sample(1, "heat", attributes))[0]
     assert point.fields == {
         "state": "heat",
-        "value": 2.0,
+        # Like HA: only a second "value" gets another name
+        "value": 3.0,
         "current_temperature": 20.5,
-        "value_": 3.0,
     }
     assert logger.on_sample(Sample(2, "heat", attributes | {"hvac_action": "idle"})) == []
     changed = logger.on_sample(
@@ -235,7 +236,9 @@ def test_line_protocol():
 
 
 def fields_of(state, rules=None, record=None, entity=E, **attributes):
-    logger = EntityLogger(entity, entity, rules or Rules(), StateNumbers(record or {}))
+    logger = EntityLogger(
+        entity, entity, rules or Rules(), StateNumbers({} if record is None else record)
+    )
     return logger.preview(Sample(1, state, attributes))
 
 
@@ -280,7 +283,7 @@ def test_store_as(store, on, number):
     default = Rules(store_switch=store)
     assert fields_of("on", default) == on
     assert fields_of("5.5", default) == {"value": 5.5}
-    assert fields_of("abc", default) == {"state": "abc", "value": 2.0}
+    assert fields_of("abc", default) == {"state": "abc"}
     assert fields_of("on", Rules(store="auto", store_switch=store)) == {
         "state": "on",
         "value": 1.0,
@@ -301,17 +304,14 @@ def test_switching_as_number_ignores_min_delta():
 def test_numbers_for_texts():
     record = {}
     numbers = StateNumbers(record)
-    # Without a fixed list from 2, because 0 and 1 mean closed and open
-    assert [numbers.get(s, "cover", {}) for s in ("opening", "closing", "opening")] == [
-        2,
-        3,
-        2,
-    ]
-    record["numbers"]["closing"] = 7.5
+    # Without a fixed list nobody knows a good number, the user assigns it
+    assert numbers.get("opening", "cover", {}) is None
+    assert (numbers.known, numbers.everything) == ({}, {"opening": None})
+    record["numbers"] = {"opening": 2, "closing": 7.5, "stopped": None}
     assert numbers.get("closing", "cover", {}) == 7.5
-    assert numbers.get("stopped", "cover", {}) == 8
-    record["numbers"]["stopped"] = None
+    assert numbers.get("open", "cover", {}) == 1
     assert numbers.get("stopped", "cover", {}) is None
+    assert numbers.everything == record["numbers"]
 
     # A fixed list in its order, new entries never move the old ones
     record = {}
@@ -320,26 +320,60 @@ def test_numbers_for_texts():
     assert numbers.get("n", "sensor", {"options": ["n", "a", "b"]}) == 2
     assert record["numbers"] == {"a": 0, "b": 1, "n": 2}
     numbers = StateNumbers({})
-    assert numbers.get("heat", "climate", {"hvac_modes": ["off", "heat", "auto"]}) == 2
-    assert numbers.known == {"heat": 2, "auto": 3}
+    modes = {"operation_list": ["AUTO", "ECO", "ELEC"]}
+    assert numbers.get("ECO", "water_heater", modes) == 1
+    # Not in the list, and 0 is taken already
+    assert numbers.get("off", "water_heater", modes) == 3
 
 
-def test_free_text_gets_no_numbers():
+def test_known_words_get_one_and_zero():
+    numbers = StateNumbers({})
+    states = ("Aus", "Wärmepumpe", "An")
+    assert [numbers.get(s, "sensor", {}) for s in states] == [0, None, 1]
+    assert numbers.everything == {"Aus": 0, "An": 1, "Wärmepumpe": None}
+    numbers = StateNumbers({})
+    modes = {"hvac_modes": ["off", "heat", "auto"]}
+    assert numbers.get("heat", "climate", modes) == 2
+    assert numbers.known == {"off": 0, "heat": 2, "auto": 3}
+    # Two words for the same are two different states
+    options = {"options": ["closed", "off", "on"]}
+    numbers = StateNumbers({})
+    numbers.get("off", "sensor", options | {"options": ["zu", "aus", "an"]})
+    numbers.get("zu", "sensor", {"options": ["zu", "aus", "an"]})
+    assert numbers.known == {"zu": 0, "aus": 2, "an": 1}
+
+
+def test_on_off_in_a_longer_list():
+    options = ["mainsoff", "off", "on", "standby"]
+    record = {}
+    assert fields_of("off", record=record, options=options) == {
+        "state": "off",
+        "value": 0,
+    }
+    assert record["numbers"] == {"mainsoff": 2, "off": 0, "on": 1, "standby": 3}
+    record["numbers"]["off"] = 5
+    assert fields_of("off", record=record, options=options)["value"] == 5
+    assert entity_kind("off", "sensor", {"options": options}) == "text"
+    assert entity_kind("off", "sensor", {"options": ["on", "off"]}) == "pair"
+    # Boolean stays boolean
+    assert fields_of("on", Rules(store="bool"), record, options=options) == {
+        "value_bool": True
+    }
+
+
+def test_free_text_is_not_remembered():
     record = {}
     numbers = StateNumbers(record)
     assert numbers.get("2026-12-30T10:00:00+00:00", "sensor", {}) is None
     assert numbers.get("x" * 41, "sensor", {}) is None
     assert numbers.get("Hallo", "input_text", {}) is None
     assert record == {}
-    for i in range(12):
-        assert numbers.get(f"Text {i}", "sensor", {}) == i + 2
-    assert numbers.get("Text 13", "sensor", {}) is None
-    assert record == {"free_text": True}
-    assert numbers.get("Text 1", "sensor", {}) is None
+    for i in range(50):
+        assert numbers.get(f"Text {i}", "sensor", {}) is None
+    assert len(record["seen"]) == 30
     # The user can still assign numbers
     record["numbers"] = {"Text 1": 5}
     assert numbers.get("Text 1", "sensor", {}) == 5
-    assert numbers.get("Text 2", "sensor", {}) is None
 
 
 def test_changed_options_are_written_at_once():

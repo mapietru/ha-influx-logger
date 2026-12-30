@@ -1,5 +1,5 @@
 name: Influx Logger
-version: "0.2.0"
+version: "0.3.0"
 slug: influx_logger
 description: Schreibt ausgewählte Entitäten nach InfluxDB 1.x, je Entität einstellbar
 url: https://github.com/mapietru/ha-influx-logger

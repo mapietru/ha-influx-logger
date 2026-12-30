@@ -64,8 +64,26 @@ STATE_PAIRS = (
     ("true", "false"),
 )
 
-# States of entities without a fixed list get numbers up to this many different ones
-STATES_LIMIT = 12
+# Same meaning in other words. HA writes no number for them, so they are only a
+# proposal that the user can change.
+WORD_NUMBERS = {
+    "on": 1, "an": 1, "ein": 1, "yes": 1, "ja": 1, "true": 1, "wahr": 1,
+    "open": 1, "offen": 1, "geöffnet": 1, "auf": 1, "active": 1, "aktiv": 1,
+    "enabled": 1, "aktiviert": 1, "eingeschaltet": 1, "anwesend": 1,
+    "off": 0, "aus": 0, "no": 0, "nein": 0, "false": 0, "falsch": 0,
+    "closed": 0, "zu": 0, "geschlossen": 0, "inactive": 0, "inaktiv": 0,
+    "disabled": 0, "deaktiviert": 0, "ausgeschaltet": 0, "abwesend": 0,
+}  # fmt: skip
+# Where an entity lists its possible states
+STATE_LISTS = {"climate": "hvac_modes", "water_heater": "operation_list"}
+# Never more than two states
+TWO_STATE_DOMAINS = {
+    "automation", "binary_sensor", "fan", "humidifier", "input_boolean", "light",
+    "remote", "schedule", "script", "siren", "sun", "switch", "update",
+}  # fmt: skip
+
+# So many texts without a number are remembered for the settings
+SEEN_LIMIT = 30
 OPTIONS_LIMIT = 100
 TEXT_LENGTH = 40
 # Never a small set of states
@@ -142,12 +160,27 @@ def state_kind(state: str) -> str:
     return "number"
 
 
+def _word_number(text: str) -> float | None:
+    """1 or 0 for every known word."""
+    number = pair_number(text)
+    return WORD_NUMBERS.get(text.strip().lower()) if number is None else number
+
+
 def _fixed_states(domain: str, attributes: dict[str, Any]) -> list[str]:
     """All possible states if the entity names them."""
-    names = attributes.get("hvac_modes" if domain == "climate" else "options")
+    names = attributes.get(STATE_LISTS.get(domain, "options"))
     if not isinstance(names, list) or len(names) > OPTIONS_LIMIT:
         return []
     return [single_line(str(name)) for name in names]
+
+
+def entity_kind(state: str, domain: str, attributes: dict[str, Any]) -> str:
+    """Like state_kind, "text" also for on/off as part of a longer list."""
+    kind = state_kind(state)
+    names = _fixed_states(domain, attributes)
+    if kind == "pair" and any(pair_number(name) is None for name in names):
+        return "text"
+    return kind
 
 
 class StateNumbers:
@@ -166,47 +199,63 @@ class StateNumbers:
         """Text and number, None if the user wants no number for a text."""
         return self._record.get("numbers", {})
 
-    def _assign(self, names: list[str], first: int) -> None:
+    @property
+    def everything(self) -> dict[str, float | None]:
+        """The known ones and texts that were seen but have no number."""
+        return self.known | {
+            text: None for text in self._record.get("seen", []) if text not in self.known
+        }
+
+    def _assign(self, names: list[str]) -> None:
+        """Numbers for new texts, 1 and 0 belong to on/off, open/closed and so on."""
         numbers = self._record.setdefault("numbers", {})
-        used = [int(n) for n in numbers.values() if n is not None]
-        number = max([first - 1, *used]) + 1
+        used = {number for number in numbers.values() if number is not None}
+        words = any(_word_number(name) is not None for name in names)
+        following = max([1 if words else -1, *map(int, used)]) + 1
         for name in names:
-            if name not in numbers and pair_number(name) is None:
-                numbers[name] = number
-                number += 1
+            if name in numbers:
+                continue
+            number = _word_number(name)
+            if number is None or number in used:
+                number, following = following, following + 1
+            numbers[name] = int(number)
+            used.add(number)
         self.changed = True
 
     def get(self, text: str, domain: str, attributes: dict[str, Any]) -> float | None:
-        """Number of a text, new texts are added at the end."""
+        """Number of a text. Unknown ones get none, a guess would only confuse."""
         if text in self.known:
             number = self.known[text]
             return None if number is None else float(number)
-        if self._record.get("free_text") or domain in FREE_TEXT_DOMAINS:
+        if domain in FREE_TEXT_DOMAINS:
             return None
         fixed = _fixed_states(domain, attributes)
+        pair = pair_number(text)
         if text in fixed:
-            # 0 and 1 belong to on/off, open/closed and so on
-            mixed = any(pair_number(name) is not None for name in fixed)
-            self._assign(fixed, 2 if mixed else 0)
+            if pair is not None and all(pair_number(x) is not None for x in fixed):
+                return pair
+            self._assign(fixed)
+        elif pair is not None and pair not in self.known.values():
+            return pair
+        elif _word_number(text) is not None:
+            self._assign([text])
         else:
+            seen = self._record.get("seen", [])
             if (
-                attributes.get("device_class") in ("timestamp", "date")
-                or len(text) > TEXT_LENGTH
-                or _LOOKS_LIKE_TIME.match(text)
+                text not in seen
+                and len(seen) < SEEN_LIMIT
+                and attributes.get("device_class") not in ("timestamp", "date")
+                and len(text) <= TEXT_LENGTH
+                and not _LOOKS_LIKE_TIME.match(text)
             ):
-                return None
-            if not fixed and len(self.known) >= STATES_LIMIT:
-                # Free text after all, numbers would only pile up
-                self._record["free_text"] = True
-                self._record.pop("numbers", None)
+                self._record["seen"] = [*seen, text]
                 self.changed = True
-                return None
-            self._assign([text], 2)
+            return None
         return float(self.known[text])
 
 
 def state_fields(
-    state: str, rules: Rules, number_of: Callable[[str], float | None]
+    state: str, rules: Rules, kind: str, number_of: Callable[[str], float | None]
 ) -> tuple[dict[str, FieldValue], float | None]:
     """Fields of a state, and its number if it is a measured value."""
     try:
@@ -222,12 +271,12 @@ def state_fields(
             number = round(number, rules.decimals)
         return {FIELD_VALUE: number}, number
     text = single_line(state)
-    pair = pair_number(state)
+    pair = pair_number(state) if kind == "pair" else None
     store = rules.store or (STORE_AUTO if pair is None else rules.store_switch)
-    if store == STORE_BOOL and pair is not None:
-        return {FIELD_BOOL: bool(pair)}, None
-    mapped = pair
-    if store in (STORE_AUTO, STORE_NUMBER) and pair is None:
+    if store == STORE_BOOL and (known := pair_number(state)) is not None:
+        return {FIELD_BOOL: bool(known)}, None
+    mapped = None
+    if store in (STORE_AUTO, STORE_NUMBER):
         mapped = number_of(text)
     if store in (STORE_TEXT, STORE_BOOL) or mapped is None:
         return {FIELD_STATE: text}, None
@@ -341,6 +390,7 @@ class EntityLogger:
         values, number = state_fields(
             sample.state,
             self.rules,
+            entity_kind(sample.state, domain, sample.attributes),
             lambda text: self.numbers.get(text, domain, sample.attributes),
         )
         if not values:

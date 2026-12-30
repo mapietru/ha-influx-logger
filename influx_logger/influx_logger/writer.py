@@ -43,6 +43,7 @@ class Writer:
         self.error = ""
         self.down_since: float | None = None
         self.last_write: float | None = None
+        self.written = 0
         # measurement -> (time, explanation) of refused values
         self.rejections: dict[str, tuple[float, str]] = {}
         # (measurement, field) -> time of the refusal
@@ -113,6 +114,7 @@ class Writer:
         while lines:
             try:
                 await self._influx.write(lines)
+                self.written += len(lines)
             except InfluxTooLarge as err:
                 if len(lines) == 1:
                     _LOGGER.warning("InfluxDB refused a value: %s", err)

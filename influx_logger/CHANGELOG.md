@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0
+
+**Vor dem Update ein Backup der App anlegen.** Das Datenformat bleibt gleich.
+
+Neu
+
+- Verlauf: Wert oder Attribut wählen, Graph, Liste und Korrektur beziehen sich darauf
+- Bereich im Graph markieren, die Liste zeigt genau diese Werte
+- Zeiträume von „Letzte Stunde“ bis „Alles“, Blättern um die gewählte Zeitspanne
+- Attribute lassen sich korrigieren und einzeln löschen
+- Liste: Etage und Raum vorn, Breiten nach Inhalt, verschiebbare Trennlinie, einklappbare
+  Gruppen, zusätzliche Attribute zum Aufklappen und Aufzeichnen
+- Einschalten öffnet die Einstellungen der Entität
+- Status: Aufbewahrung, Größe, Zuwachs, älteste und neueste Werte, geschriebene Werte am Tag
+
+Geändert
+
+- Eine Zahl bekommen von selbst nur bekannte Paare, jetzt auch deutsche, und Entitäten mit
+  fester Liste. Andere Texte erst, wenn eine Zahl eingetragen wird
+- Zahlen werden zusammen gespeichert, vorhandene Werte lassen sich anpassen
+- Zahlen aus 0.2.0 bleiben. Unter „Vorgaben“ lassen sie sich mit Vorschau neu bestimmen
+- Datenbank: ein Knopf „Prüfen und speichern“, ein fehlerhafter Zugang wird nicht gespeichert
+
+Behoben
+
+- Der Graph zeigt immer den gespeicherten Text, auch wenn sich dessen Zahl geändert hat
+- „An“ und „Aus“ bekommen 1 und 0 statt fortlaufender Zahlen
+- Abgeschnittene Texte in Auswahlfeldern
+
 ## 0.2.0
 
 **Vor dem Update ein Backup der App anlegen.** Zwei eigene Zusatzfelder heißen jetzt anders,

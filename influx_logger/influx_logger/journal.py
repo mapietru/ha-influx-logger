@@ -23,7 +23,7 @@ class Entry:
 
     id: str
     measurement: str
-    action: str  # "delete" or "correct"
+    action: str  # "delete", "correct" or "numbers"
     at: float
     count: int
     start: int
@@ -57,9 +57,14 @@ class JournalWriter:
             entry.end = max(entry.end, point.ts)
         entry.count += len(points)
 
-    def commit(self) -> Entry:
-        """Finish the copy. Only now may the database be changed."""
+    def commit(self, count: int | None = None) -> Entry:
+        """Finish the copy. Only now may the database be changed.
+
+        count: what to show if not every saved point is concerned.
+        """
         self._file.close()
+        if count is not None:
+            self._entry.count = count
         self._journal.register(self._entry)
         return self._entry
 

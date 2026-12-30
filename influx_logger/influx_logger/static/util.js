@@ -112,38 +112,41 @@ export function toInput(date) {
 }
 
 export const RANGES = [
-  ["custom", "Eigener Zeitraum"],
-  ["m10", "Letzte 10 Minuten"],
-  ["m30", "Letzte 30 Minuten"],
   ["h1", "Letzte Stunde"],
-  ["day", "Dieser Tag"],
-  ["h24", "Letzte 24 Stunden"],
-  ["week", "Diese Woche"],
-  ["lweek", "Letzte Woche"],
-  ["week2", "Diese 2 Wochen"],
-  ["lweek2", "Letzte 2 Wochen"],
-  ["month", "Dieser Monat"],
+  ["day", "Heute"],
+  ["yesterday", "Gestern"],
+  ["d7", "Letzte 7 Tage"],
   ["d30", "Letzte 30 Tage"],
-  ["year", "Dieses Jahr"],
   ["m12", "Letzte 12 Monate"],
+  ["all", "Alles"],
+  ["custom", "Eigener Zeitraum"],
 ];
 
 export function range(key, now = new Date()) {
   const y = now.getFullYear(), m = now.getMonth(), d = now.getDate();
-  const day = (n) => new Date(y, m, d - n);
-  const ago = (minutes) => new Date(now.getTime() - minutes * 60000);
-  const monday = (now.getDay() + 6) % 7;
-  // The end of a past week is one millisecond before Monday
-  const end = (date) => new Date(date.getTime() - 1);
+  const ago = (days) => new Date(y, m, d - days, now.getHours(), now.getMinutes(), now.getSeconds());
   const [from, to] = {
-    m10: [ago(10)], m30: [ago(30)], h1: [ago(60)], h24: [ago(1440)], d30: [ago(43200)],
-    day: [day(0)], week: [day(monday)], week2: [day(monday + 7)],
-    lweek: [day(monday + 7), end(day(monday))],
-    lweek2: [day(monday + 14), end(day(monday))],
-    month: [new Date(y, m, 1)], year: [new Date(y, 0, 1)],
+    h1: [new Date(now.getTime() - 3600000)],
+    day: [new Date(y, m, d)],
+    yesterday: [new Date(y, m, d - 1), new Date(new Date(y, m, d).getTime() - 1)],
+    d7: [ago(7)], d30: [ago(30)],
     m12: [new Date(y - 1, m, d, now.getHours(), now.getMinutes())],
   }[key];
   return [from.getTime(), (to ?? now).getTime()];
+}
+
+// The same span before or after a range. Whole days stay whole days, also when
+// the clock changes.
+export function shifted(from, to, direction) {
+  const start = new Date(from), end = new Date(to + 1);
+  const midnight = (date) => !date.getHours() && !date.getMinutes() && !date.getSeconds() && !date.getMilliseconds();
+  if (midnight(start) && midnight(end)) {
+    const days = Math.round((end - start) / 86400000) * direction;
+    const move = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + days).getTime();
+    return [move(start), move(end) - 1];
+  }
+  const span = (to - from) * direction;
+  return [from + span, to + span];
 }
 
 // Round steps for the axis of values

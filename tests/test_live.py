@@ -5,6 +5,7 @@ import itertools
 import time
 
 from conftest import DATABASE, HA_URL, INFLUX_URL, wait_for
+from influx_logger.influx_v1 import Connection, InfluxV1
 import pytest
 
 
@@ -100,10 +101,8 @@ async def test_label_in_home_assistant(app, ha, influx):
     # Set in HA, the app follows at runtime
     await ha.labels("input_boolean.start", [label])
     await wait_for(lambda: is_on("input_boolean.start", True))
-    assert (await app.get("entities"))[0]["id"] in {
-        "input_boolean.start",
-        "input_boolean.lampe",
-    }
+    found = {e["id"]: e for e in await app.get("entities")}
+    assert found["input_boolean.start"]["recent"] > 0
     await eventually(influx, "input_boolean.start", [0])
     await ha.labels("input_boolean.start", [])
     await wait_for(lambda: is_on("input_boolean.start", False))
@@ -225,14 +224,14 @@ async def test_attributes_and_limits(app, ha, influx):
         "heating",
     )
     view = await values(app, "climate.room")
-    # Only text is known without a fixed list, so the numbers start at 2
-    assert view["summary"]["last"] | {"t": 0} == {"t": 0, "v": 2, "s": "heat"}
+    # Without a fixed list only the user assigns numbers
+    assert view["summary"]["last"] | {"t": 0} == {"t": 0, "v": None, "s": "heat"}
     detail = await app.get("entities/climate.room")
     assert detail["attributes"] == [
-        {"name": "current_temperature", "value": 21},
-        {"name": "hvac_action", "value": "heating"},
+        {"name": "current_temperature", "value": 21, "on": True, "common": False},
+        {"name": "hvac_action", "value": "heating", "on": True, "common": False},
     ]
-    assert (detail["kind"], detail["numbers"]) == ("text", {"heat": 2})
+    assert (detail["kind"], detail["numbers"]) == ("text", {"heat": None})
     await ha.state("sensor.limited", 3)
     await app.enable("sensor.limited")
     await app.rules("sensor.limited", max_value=60, decimals=1)
@@ -297,11 +296,12 @@ async def test_view_correct_delete_undo(app, influx):
 
     # Correct
     target = {"time": str(base + 3), "tags": {"domain": "sensor", "entity_id": "x"}}
-    await app.request("POST", f"{path}/correct", target | {"value": "3,5"})
+    await app.request("POST", f"{path}/correct", target | {"values": {"": "3,5"}})
     assert (await influx.values("sensor.simple"))[3] == 3.5
     view = await values(app, "sensor.simple")
     assert next(p for p in view["points"] if p["value"] == 3.5)["kind"] == "korrigiert"
-    error = await app.request("POST", f"{path}/correct", target | {"value": "x"}, 400)
+    wrong = target | {"values": {"": "x"}}
+    error = await app.request("POST", f"{path}/correct", wrong, 400)
     assert error["error"] == "Bitte eine Zahl eingeben."
 
     # Delete a range
@@ -511,10 +511,11 @@ async def test_store_as(app, ha, influx):
         {"state": "on"},
     ]
     view = await values(app, entity)
-    assert [value for _, value in view["chart"]] == [1, 1, 0, 0, 1]
-    assert view["summary"]["count"] == 5
+    # A point with a text shows the text, also without a number
+    assert [value for _, value in view["chart"]] == ["on", 1, 0, 0, 1, "on"]
+    assert view["summary"]["count"] == 6
     point = next(p for p in view["points"] if p["value"] == 0)
-    change = {"time": point["time"], "tags": point["tags"], "value": "1"}
+    change = {"time": point["time"], "tags": point["tags"], "values": {"": "1"}}
     await app.request("POST", f"entities/{entity}/correct", change)
     view = await values(app, entity)
     assert [value for _, value in view["chart"]].count(0) == 1
@@ -522,7 +523,8 @@ async def test_store_as(app, ha, influx):
         "POST", f"entities/{entity}/undo", {"entry": view["journal"][0]["id"]}
     )
     view = await values(app, entity)
-    assert [value for _, value in view["chart"]] == [1, 1, 0, 0, 1]
+    # A point with a text shows the text, also without a number
+    assert [value for _, value in view["chart"]] == ["on", 1, 0, 0, 1, "on"]
 
 
 async def test_numbers_for_texts(app, ha, influx):
@@ -541,15 +543,222 @@ async def test_numbers_for_texts(app, ha, influx):
     await app.request("PUT", f"entities/{entity}", body)
     for state in ("run", "broken", "done"):
         await ha.state(entity, state, options=options)
-    # "done" was written as text only, once after the change and once at the end
-    await eventually(influx, entity, [1, 2, 10, 11])
+    # "done" is text only by the user, "broken" is not in the list
+    await eventually(influx, entity, [1, 2, 10])
     await asyncio.sleep(2)
     rows = await influx.rows(entity, '"value","state"')
     assert [r["state"] for r in rows] == ["run", "done", "done", "run", "broken", "done"]
-    assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": 11}
+    assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": None}
     await app.stop()
     await app.start()
-    assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": 11}
+    assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": None}
+
+
+async def test_stored_numbers_follow_the_map(app, ha, influx):
+    """The chart shows the text, stored numbers are adapted on request."""
+    entity = "sensor.mode"
+    path = f"entities/{entity}"
+    for i, state in enumerate(("Aus", "Eco", "Aus")):
+        await ha.state(entity, state)
+        if not i:
+            await app.enable(entity)
+            await eventually(influx, entity, [0])
+    await eventually(influx, entity, [0, 0])
+    before = await influx.rows(entity, '"value","state"')
+    assert [r["state"] for r in before] == ["Aus", "Eco", "Aus"]
+    assert (await app.get(f"{path}/numbers"))["count"] == 0
+
+    body = {"rules": {}, "measurement": None, "numbers": {"Aus": 5, "Eco": 6}}
+    await app.request("PUT", path, body)
+    # The present state is written with its new number
+    await eventually(influx, entity, [0, 0, 5])
+    view = await values(app, entity)
+    assert [value for _, value in view["chart"]] == ["Aus", "Eco", "Aus", "Aus"]
+    assert (await app.get(f"{path}/numbers"))["count"] == 3
+    assert (await app.request("POST", f"{path}/numbers", {}))["count"] == 3
+    assert await influx.values(entity) == [5, 6, 5, 5]
+    assert (await app.get(f"{path}/numbers"))["count"] == 0
+
+    entry = (await values(app, entity))["journal"][0]
+    assert (entry["action"], entry["count"]) == ("numbers", 3)
+    await app.request("POST", f"{path}/undo", {"entry": entry["id"]})
+    assert (await influx.rows(entity, '"value","state"'))[:3] == before
+    await app.enable(entity, False)
+
+    # Many points without a number, mixed with others and another series
+    start = (now_ms() - 86_400_000) * 1_000_000
+    lines = [
+        f'{entity},entity_id=x state="{("Aus", "Eco", "Party")[i % 3]}" {start + i}'
+        for i in range(1500)
+    ]
+    lines.append(f'{entity},entity_id=y state="Party",power=3i {start + 6}')
+    await influx.write("\n".join(lines))
+    many = await influx.rows(entity)
+    changed = (await app.request("POST", f"{path}/numbers", {}))["count"]
+    assert changed > 1000
+    entries = (await app.get(f"{path}/values?from=0&to=1&all=1"))["journal"]
+    await app.request("POST", f"{path}/undo", {"entry": entries[0]["id"]})
+    order = lambda row: sorted(row.items(), key=str)  # noqa: E731
+    found = await influx.rows(entity)
+    assert sorted(found, key=order) == sorted(many, key=order)
+    left = (await app.get(f"{path}/values?from=0&to=1&all=1"))["journal"]
+    assert [e["id"] for e in left] == [e["id"] for e in entries[1:]]
+
+
+async def test_numbers_are_determined_again(app, ha, influx):
+    """Numbers of version 0.2.0, which only knew English words."""
+    entity = "sensor.old_numbers"
+    await ha.state(entity, "Aus")
+    await app.enable(entity)
+    old = {"Aus": 2, "An": 3, "Eco": 4}
+    body = {"rules": {}, "measurement": None, "numbers": old}
+    await app.request("PUT", f"entities/{entity}", body)
+    await ha.state(entity, "An")
+    await eventually(influx, entity, [0, 2, 3])
+    found = {p["id"]: p for p in await app.get("numbers")}
+    # A number for an unknown text may be a choice of the user, so it stays
+    assert found[entity]["old"] == old
+    assert found[entity]["new"] == {"Aus": 0, "An": 1, "Eco": 4}
+    result = await app.request("POST", "numbers", {"ids": [entity], "stored": True})
+    assert result == {"entities": 1, "count": 2}
+    assert entity not in {p["id"] for p in await app.get("numbers")}
+    assert (await influx.values(entity))[:3] == [0, 0, 1]
+    await app.enable(entity, False)
+
+
+async def test_attribute_in_chart_and_correction(app, ha, influx):
+    entity = "sensor.meter"
+    path = f"entities/{entity}"
+    await ha.state(entity, 0)
+    base = (now_ms() - 600_000) * 1_000_000
+    second = 1_000_000_000
+    lines = [
+        f'{entity},entity_id=meter value={i},power={i * 10},phase_str="L{i}"'
+        f" {base + i * second}"
+        for i in range(6)
+    ]
+    # A point without the attribute
+    lines.append(f"{entity},entity_id=meter value=99 {base + 6 * second}")
+    await influx.write("\n".join(lines))
+    original = await influx.rows(entity)
+
+    async def view(**query):
+        start, end = base // 1_000_000 - 1000, base // 1_000_000 + 60_000
+        query = {"from": start, "to": end} | query
+        text = "&".join(f"{key}={value}" for key, value in query.items())
+        return await app.get(f"{path}/values?{text}")
+
+    found = await view()
+    assert (found["field"], found["fields"]) == ("", ["phase", "power"])
+    assert found["summary"]["count"] == found["listed"] == 7
+    found = await view(field="power")
+    assert [value for _, value in found["chart"]] == [0, 10, 20, 30, 40, 50]
+    assert (found["summary"]["min"], found["summary"]["max"]) == (0, 50)
+    assert [p["shown"] for p in found["points"]] == [50, 40, 30, 20, 10, 0]
+    found = await view(field="phase")
+    assert [value for _, value in found["chart"]] == [f"L{i}" for i in range(6)]
+    # Unknown attribute: back to the value
+    assert (await view(field="gone"))["field"] == ""
+
+    # A marked part, a limit, and everything from the first to the last value
+    mark = {"mark_from": base // 1_000_000 + 900, "mark_to": base // 1_000_000 + 3100}
+    found = await view(field="power", **mark)
+    assert [p["shown"] for p in found["points"]] == [30, 20, 10]
+    assert (found["listed"], found["summary"]["count"]) == (3, 6)
+    found = await view(limit=2)
+    assert ([p["value"] for p in found["points"]], found["listed"]) == ([99, 5], 7)
+    found = await app.get(f"{path}/values?from=0&to=1&all=1&field=power")
+    assert (found["from"], found["to"]) == (
+        base // 1_000_000,
+        (base + 5 * second) // 1_000_000,
+    )
+    assert found["summary"]["count"] == 6
+
+    # Several values of one point at once, the types stay
+    target = {"time": str(base + second), "tags": {"entity_id": "meter"}}
+    change = target | {"values": {"": "1,5", "power": "7", "phase_str": "L9"}}
+    await app.request("POST", f"{path}/correct", change)
+    row = (await influx.rows(entity))[1]
+    assert (row["value"], row["power"], row["phase_str"]) == (1.5, 7, "L9")
+    wrong = target | {"values": {"power": "much"}}
+    await app.request("POST", f"{path}/correct", wrong, 400)
+
+    # Deleting an attribute keeps the rest of the point
+    points = {"points": [target], "field": "phase"}
+    assert (await app.request("POST", f"{path}/delete", points))["count"] == 1
+    row = (await influx.rows(entity))[1]
+    assert (row["value"], row["power"], "phase_str" in row) == (1.5, 7, False)
+    part = {"from": mark["mark_from"], "to": mark["mark_to"], "field": "power"}
+    assert (await app.request("POST", f"{path}/delete", part))["count"] == 3
+    rows = await influx.rows(entity)
+    assert [r["value"] for r in rows] == [0, 1.5, 2, 3, 4, 5, 99]
+    assert [r.get("power") for r in rows] == [0, None, None, None, 40, 50, None]
+    assert rows[2]["phase_str"] == "L2"
+
+    for _ in range(3):
+        entry = (await view())["journal"][0]["id"]
+        await app.request("POST", f"{path}/undo", {"entry": entry})
+    assert await influx.rows(entity) == original
+
+
+async def test_attributes_in_the_list(app, ha, influx):
+    entity = "sensor.outlet"
+    extra = {"unit_of_measurement": "W", "state_class": "measurement", "voltage": 230}
+    await ha.state(entity, 5, current=1.5, **extra)
+
+    async def listed(opened):
+        found = {e["id"]: e for e in await app.get(f"entities?open={opened}")}
+        return found[entity]
+
+    # What every entity has does not count
+    assert ((await listed(""))["extra"], (await listed(""))["attributes"]) == (2, [])
+    for opened in ("all", entity):
+        names = [a["name"] for a in (await listed(opened))["attributes"]]
+        assert names == ["current", "voltage"]
+    await app.rules(entity, decimals=1)
+    path = f"entities/{entity}/attribute"
+    await app.request("POST", path, {"name": "voltage", "on": True})
+    await app.request("POST", path, {"name": "current", "on": True})
+    await app.request("POST", path, {"name": "current", "on": False})
+    detail = await app.get(f"entities/{entity}")
+    assert detail["rules"] == {"decimals": 1, "attributes": ["voltage"]}
+    assert [a["on"] for a in (await listed("all"))["attributes"]] == [False, True]
+    await app.enable(entity)
+    await eventually(influx, entity, [5])
+    row = (await influx.rows(entity))[0]
+    assert (row["voltage"], "current" in row) == (230, False)
+    await app.enable(entity, False)
+
+
+async def test_facts_about_the_database(app, influx, session):
+    status = await app.get("status")
+    assert status["written"]["today"] > 0
+    facts = await app.get("database")
+    assert facts["database"] == DATABASE
+    assert facts["retention"] in (None, "0s")
+    assert facts["measurements"] > 5 and facts["series"] >= facts["measurements"]
+    assert 0 < facts["first"] <= facts["last"] <= now_ms() + 1000
+    assert "size" in facts
+
+
+async def test_facts_with_few_rights(influx, session):
+    """A normal user sees no size until the right is granted."""
+    name = "facts_test"
+    await influx.query(f'CREATE DATABASE "{name}" WITH DURATION 30d')
+    await influx.query("CREATE USER reader WITH PASSWORD 'reader'")
+    await influx.query(f'GRANT ALL ON "{name}" TO reader')
+    client = InfluxV1(session, Connection(INFLUX_URL, name, "reader", "reader"))
+    try:
+        await client.write(["a value=1", "b value=2"])
+        facts = await client.facts()
+        assert facts["retention"] == "720h0m0s"
+        assert facts["size"] is None and facts["size_error"]
+        await influx.query('GRANT READ ON "_internal" TO reader')
+        facts = await client.facts()
+        assert not facts.get("size_error")
+    finally:
+        await influx.query("DROP USER reader")
+        await influx.query(f'DROP DATABASE "{name}"')
 
 
 async def test_device_area_and_floor(app, ha):
@@ -706,10 +915,8 @@ async def test_same_format_as_home_assistant(app, ha, influx, session):
         same = sorted(theirs)[-3:]
         assert sorted(own)[-3:] == same
         if entity == "sensor.same_text":
-            # Numbers for texts are an addition of the app
-            for key in same:
-                assert own[key].pop("value") in (2, 3)
-                assert own[key].pop("value_") == theirs[key].pop("value")
+            # Like HA: the attribute "value" is stored under its name
+            assert {own[key]["value"] for key in same} == {7}
         assert [own[key] for key in same] == [theirs[key] for key in same]
         # HA can go on writing into the database of the app
         await influx.query(

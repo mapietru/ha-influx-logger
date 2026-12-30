@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 import contextlib
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import logging
@@ -20,7 +21,8 @@ import aiohttp
 from . import __version__
 from .buffer import Buffer
 from .ha import HomeAssistant, HomeAssistantError, to_ns
-from .influx_v1 import Connection, InfluxError, InfluxV1
+from .influx_v1 import Connection, InfluxError, InfluxV1, ident
+from .influx_v1 import text as quoted
 from .journal import Journal
 from .lineproto import Point, single_line, to_line
 from .rules import (
@@ -35,11 +37,13 @@ from .rules import (
     SECOND,
     STATE_NUMBERS,
     STATE_PAIRS,
+    STORE_TEXT,
+    TWO_STATE_DOMAINS,
     EntityLogger,
     Sample,
     StateNumbers,
+    entity_kind,
     pair_number,
-    state_kind,
 )
 from .settings import InvalidSettings, Settings, clean_numbers, clean_rules
 from .writer import Writer
@@ -60,6 +64,37 @@ HISTORY_DAYS = 400
 HISTORY_ROWS = 500_000
 RECENT_SECONDS = 86_400
 LIST_LIMIT = 100
+MOST_LISTED = 2000
+# More points than this are deleted as a range
+SINGLE_DELETES = 200
+WRITE_BATCH = 5000
+# Counters of written values are kept this long
+COUNT_DAYS = 31
+FACTS_SECONDS = 60
+# Fields of the value itself, everything else is an attribute
+MAIN_FIELDS = (FIELD_VALUE, FIELD_BOOL, FIELD_STATE)
+INTERNAL_FIELDS = {
+    *MAIN_FIELDS, FIELD_CHANGED_BY, FIELD_REPEATED, FIELD_CORRECTED,
+    # Names of version 0.1.0
+    "repeated", "corrected",
+}  # fmt: skip
+# Attributes that describe an entity but are no measured values
+COMMON_ATTRIBUTES = {
+    "access_token", "app_id", "assumed_state", "attribution", "auto_update",
+    "available_modes", "code_arm_required", "code_format", "device_class",
+    "device_name", "display_precision", "editable", "effect_list", "entity_id",
+    "entity_picture", "event_types", "fan_modes", "force_update", "friendly_name",
+    "hvac_modes", "icon", "id", "initial", "is_volume_muted", "last_reset",
+    "last_triggered", "max", "max_color_temp_kelvin", "max_humidity", "max_mireds",
+    "max_temp", "min", "min_color_temp_kelvin", "min_humidity", "min_mireds",
+    "min_temp", "mode", "operation_list", "options", "pattern", "percentage_step",
+    "precision", "preset_modes", "release_summary", "release_url", "restored",
+    "sound_mode_list", "source_list", "state_class", "step",
+    "suggested_display_precision",
+    "supported_color_modes", "supported_features", "swing_horizontal_modes",
+    "swing_modes", "target_temp_step", "temperature_unit", "title",
+    "unit_of_measurement", "video_url",
+}  # fmt: skip
 _ENTITY_IDS = re.compile(r"\b[a-z0-9_]+\.[a-z0-9_]+\b")
 
 
@@ -116,6 +151,13 @@ class Service:
         self._started = False
         self._app_start_gap = True
         self._status_sent = (0.0, "")
+        self._facts: tuple[float, dict[str, Any]] = (0.0, {})
+        # Written values per day
+        self._count_file = data / "written.json"
+        self._counts: dict[str, int] = {}
+        with contextlib.suppress(OSError, ValueError):
+            self._counts = json.loads(self._count_file.read_text("utf-8"))
+        self._counted = 0
 
     # --- life cycle -------------------------------------------------------
 
@@ -148,6 +190,20 @@ class Service:
             count = self.buffer.in_memory
             self.buffer.spill()
             _LOGGER.info("%s waiting values saved to disk", count)
+        self._save_counts()
+
+    def _count(self) -> None:
+        """Add what was written since the last call to the present day."""
+        if new := self.writer.written - self._counted:
+            self._counted += new
+            today = time.strftime("%Y-%m-%d")
+            self._counts[today] = self._counts.get(today, 0) + new
+
+    def _save_counts(self) -> None:
+        self._count()
+        for day in sorted(self._counts)[:-COUNT_DAYS]:
+            del self._counts[day]
+        self._count_file.write_text(json.dumps(self._counts), "utf-8")
 
     def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coroutine)
@@ -204,6 +260,7 @@ class Service:
                 for numbers in changed:
                     numbers.changed = False
                 self.settings.save()
+            self._count()
             if self.ha.connected:
                 now = time.time_ns()
                 for logger in self.loggers.values():
@@ -642,6 +699,7 @@ class Service:
                 )
             except HomeAssistantError as err:
                 _LOGGER.warning("Status sensor could not be updated: %s", err)
+            self._save_counts()
             self._status_sent = (time.time(), present)
 
     def status(self) -> dict[str, Any]:
@@ -668,6 +726,7 @@ class Service:
                 "dropped": self.buffer.dropped,
             },
             "recording": len(self.loggers),
+            "written": self._written(),
             "label_lost": self.settings.label if self._label_lost else None,
             "rejections": [
                 {"measurement": name, "at": at, "text": reason}
@@ -676,6 +735,28 @@ class Service:
                 )
             ],
         }
+
+    def _written(self) -> dict[str, Any]:
+        """Written values today and on average over the last full days."""
+        self._count()
+        today = time.strftime("%Y-%m-%d")
+        # The first day is only a part of a day
+        full = sorted(day for day in self._counts if day != today)[1:][-7:]
+        average = sum(self._counts[day] for day in full) / len(full) if full else None
+        return {"today": self._counts.get(today, 0), "average": average}
+
+    async def database(self) -> dict[str, Any]:
+        """Facts about the database for the status page."""
+        at, facts = self._facts
+        if time.time() - at > FACTS_SECONDS or (
+            facts.get("database") != self.settings.connection.database
+        ):
+            facts = await self.influx.facts()
+            facts["username"] = self.settings.connection.username
+            for key in ("first", "last"):
+                facts[key] = facts[key] // 1_000_000 if facts[key] else None
+            self._facts = (time.time(), facts)
+        return facts
 
     # --- requests of the UI -----------------------------------------------
 
@@ -687,8 +768,35 @@ class Service:
         ):
             raise NotPossible("Diese Entität gibt es in Home Assistant nicht.")
 
-    def entities(self) -> list[dict[str, Any]]:
-        """All entities, recently marked ones first."""
+    def _attributes(self, entity_id: str) -> list[dict[str, Any]]:
+        """All attributes of an entity, common ones are marked."""
+        attributes = self.states.get(entity_id, {}).get("attributes", {})
+        chosen = self.settings.rules(entity_id).attributes
+        names = {k for k in attributes if k not in ("friendly_name", "device_name")}
+        if chosen != "all":
+            names |= set(chosen)
+        return [
+            {
+                "name": name,
+                "value": _readable(attributes.get(name)),
+                "on": chosen == "all" or name in chosen,
+                "common": name in COMMON_ATTRIBUTES
+                or isinstance(attributes.get(name), (list, dict)),
+            }
+            for name in sorted(names)
+        ]
+
+    def set_attribute(self, entity_id: str, name: str, on: bool) -> None:
+        """Record an attribute or not, the other options stay."""
+        self._require_known(entity_id)
+        chosen = [a["name"] for a in self._attributes(entity_id) if a["on"]]
+        chosen = [x for x in chosen if x != name] + ([name] if on else [])
+        self.settings.entity(entity_id).setdefault("rules", {})["attributes"] = chosen
+        self._reconfigure(entity_id)
+        self.settings.save()
+
+    def entities(self, opened: set[str] | None = None) -> list[dict[str, Any]]:
+        """All entities. The attributes only of the opened ones, None: of all."""
         result = []
         known = set(self.states) | {
             key for key, record in self.settings.entities.items() if record.get("on")
@@ -698,8 +806,15 @@ class Service:
             state = self.states.get(entity_id, {})
             attributes = state.get("attributes", {})
             record = self.settings.entities.get(entity_id, {})
+            extra = [
+                a
+                for a in self._attributes(entity_id)
+                if a["on"] or (a["value"] is not None and not a["common"])
+            ]
             result.append(
                 {
+                    "extra": len(extra),
+                    "attributes": extra if opened is None or entity_id in opened else [],
                     "id": entity_id,
                     "name": str(attributes.get("friendly_name") or entity_id),
                     "state": state.get("state", "unavailable"),
@@ -707,14 +822,13 @@ class Service:
                     "device_class": attributes.get("device_class"),
                     "on": bool(record.get("on")),
                     "renamed": bool(record.get("renamed_from")),
-                    "rules": record.get("rules", {}),
                     **self._place(entity_id),
                     "recent": record.get("since", 0)
                     if record.get("on") and record.get("since", 0) > limit
                     else 0,
                 }
             )
-        result.sort(key=lambda e: (-e["recent"], e["name"].casefold(), e["id"]))
+        result.sort(key=lambda e: (e["name"].casefold(), e["id"]))
         return result
 
     def entity(self, entity_id: str) -> dict[str, Any]:
@@ -723,10 +837,6 @@ class Service:
         record = self.settings.entities.get(entity_id, {})
         attributes = self.states.get(entity_id, {}).get("attributes", {})
         logger = self.loggers.get(entity_id)
-        selected = record.get("rules", {}).get("attributes", [])
-        names = {k for k in attributes if k not in ("friendly_name", "device_name")}
-        if isinstance(selected, list):
-            names |= set(selected)
         # On a copy, looking at an entity must not assign any numbers
         copy = deepcopy(record)
         preview = EntityLogger(
@@ -737,6 +847,13 @@ class Service:
         )
         state = self.states.get(entity_id)
         written = preview.preview(self._sample(state)) if state else {}
+        numbers = StateNumbers(copy).everything
+        domain = entity_id.partition(".")[0]
+        kind = (
+            entity_kind(state["state"], domain, attributes)
+            if state and state["state"] not in NO_VALUE_STATES
+            else None
+        )
         return {
             "id": entity_id,
             "name": str(attributes.get("friendly_name") or entity_id),
@@ -744,22 +861,19 @@ class Service:
             "state": state["state"] if state else "unavailable",
             "unit": attributes.get("unit_of_measurement"),
             "device_class": attributes.get("device_class"),
-            "kind": state_kind(state["state"])
-            if state and state["state"] not in NO_VALUE_STATES
-            else None,
+            "kind": kind,
             "written": written,
-            "numbers": copy.get("numbers", {}),
-            "free_text": bool(copy.get("free_text")),
+            "numbers": numbers,
+            # Not for a plain switch, its two states always are 1 and 0
+            "mappable": kind == "text"
+            or (kind != "number" and domain not in TWO_STATE_DOMAINS and bool(numbers)),
             "on": bool(record.get("on")),
             "has_label": entity_id in self._registry,
             "measurement": self.settings.measurement(entity_id),
             "renamed_from": record.get("renamed_from"),
             "rules": record.get("rules", {}),
             "defaults": self.settings.defaults,
-            "attributes": [
-                {"name": name, "value": _readable(attributes.get(name))}
-                for name in sorted(names)
-            ],
+            "attributes": self._attributes(entity_id),
             "rejected": logger.rejected if logger else 0,
             "last_change": str(logger.last_change_ts)
             if logger and logger.last_change_ts
@@ -837,7 +951,13 @@ class Service:
         record = self.settings.entity(entity_id)
         record["rules"] = rules
         if numbers is not None:
-            record["numbers"] = numbers
+            # Without a number and never had one: still open, not a decision
+            seen, old = record.get("seen", []), record.get("numbers", {})
+            record["numbers"] = {
+                text: number
+                for text, number in numbers.items()
+                if number is not None or text in old or text not in seen
+            }
         if name == entity_id:
             record.pop("measurement", None)
             record.pop("renamed_from", None)
@@ -964,29 +1084,83 @@ class Service:
 
     # --- values -----------------------------------------------------------
 
-    async def values(self, entity_id: str, start: int, end: int) -> dict[str, Any]:
-        """Chart, first and last value and the newest points of a range."""
+    async def values(
+        self,
+        entity_id: str,
+        start: int,
+        end: int,
+        field: str = "",
+        mark: tuple[int, int] | None = None,
+        limit: int = LIST_LIMIT,
+        everything: bool = False,
+    ) -> dict[str, Any]:
+        """Chart, first and last value and the newest points of a range.
+
+        field is an attribute, empty for the value itself. mark is a part of the
+        range, the list then only contains its points.
+        """
         self._require_known(entity_id)
         name = self.settings.measurement(entity_id)
-        summary = await self.influx.summary(name, start, end)
-        points: list[Point] = []
-        if summary["count"]:
-            points = await self.influx.points(name, start, end, LIST_LIMIT, True)
+        types = await self.influx.fields(name)
+        attributes = sorted(
+            {
+                key.removesuffix("_str") if kind == "string" else key
+                for key, kind in types.items()
+                if key not in INTERNAL_FIELDS
+            }
+        )
+        if field and field not in attributes:
+            field = ""
+        names = _field_names(field, types)
+        if everything:
+            extent = await self.influx.extent(name, names) if names else None
+            start, end = extent or (start, end)
+        summary = await self.influx.summary(name, names, start, end)
         chart = summary.pop("chart")
         for key in ("first", "last"):
             if summary[key]:
                 summary[key]["t"] = str(summary[key]["t"])
+        listed = summary["count"]
+        first, last = mark or (start, end)
+        if mark and listed:
+            listed = (await self.influx.summary(name, names, first, last))["count"]
+        points = await self._newest(name, names, first, last, limit) if listed else []
         return {
             "measurement": name,
+            "from": start // 1_000_000,
+            "to": end // 1_000_000,
+            "field": field,
+            "fields": attributes,
             "summary": summary,
+            "listed": listed,
             # Milliseconds are enough for drawing
             "chart": [[ts // 1_000_000, value] for ts, value in chart],
-            "points": [self._describe(point) for point in points],
+            "points": [self._describe(point, field) for point in points],
             "journal": self.journal.list(name),
         }
 
+    async def _newest(
+        self, name: str, names: list[str], start: int, end: int, limit: int
+    ) -> list[Point]:
+        """Newest points that contain one of the fields."""
+        limit = max(1, min(limit, MOST_LISTED))
+        found: list[Point] = []
+        while len(found) < limit:
+            times = await self.influx.field_times(
+                name, names, start, end, limit - len(found)
+            )
+            if not times:
+                break
+            # Other points can be in between, they only have other fields
+            points = await self.influx.points(
+                name, times[-1], times[0], 5 * MOST_LISTED, newest_first=True
+            )
+            found += [p for p in points if any(key in p.fields for key in names)]
+            end = points[-1].ts - 1
+        return found[:limit]
+
     @staticmethod
-    def _describe(point: Point) -> dict[str, Any]:
+    def _describe(point: Point, field: str = "") -> dict[str, Any]:
         fields = point.fields
         if fields.get(FIELD_CORRECTED):
             kind = "korrigiert"
@@ -998,17 +1172,23 @@ class Service:
             kind = f"aus {point.tags['source']}"
         else:
             kind = ""
-        internal = {FIELD_VALUE, FIELD_STATE, FIELD_BOOL, FIELD_CHANGED_BY}
-        internal |= {FIELD_REPEATED, FIELD_CORRECTED}
+        value = fields.get(FIELD_VALUE)
+        main = {
+            "value": int(fields[FIELD_BOOL]) if FIELD_BOOL in fields else value,
+            "state": fields.get(FIELD_STATE),
+        }
         return {
             "time": str(point.ts),
             "tags": point.tags,
-            "value": int(fields[FIELD_BOOL])
-            if FIELD_BOOL in fields
-            else fields.get(FIELD_VALUE),
-            "state": fields.get(FIELD_STATE),
+            **main,
+            # What the chart shows, the value itself or an attribute
+            "shown": fields.get(field, fields.get(f"{field}_str"))
+            if field
+            else main["value"]
+            if main["state"] is None
+            else main["state"],
             "kind": kind,
-            "extra": {k: v for k, v in fields.items() if k not in internal},
+            "extra": {k: v for k, v in fields.items() if k not in INTERNAL_FIELDS},
         }
 
     async def _find(
@@ -1022,9 +1202,9 @@ class Service:
         return found
 
     async def delete_points(
-        self, entity_id: str, targets: list[tuple[int, dict[str, str]]]
+        self, entity_id: str, targets: list[tuple[int, dict[str, str]]], field: str = ""
     ) -> dict[str, Any]:
-        """Delete single points, a copy is kept for undo."""
+        """Delete single points or one attribute of them, a copy is kept for undo."""
         self._require_known(entity_id)
         name = self.settings.measurement(entity_id)
         async with self._edit_lock:
@@ -1035,33 +1215,66 @@ class Service:
             copy.add(points)
             entry = copy.commit()
             await self.influx.delete_points(name, [(p.ts, p.tags) for p in points])
+            await self._write_rest(points, field)
         return {"count": entry.count}
 
-    async def delete_range(self, entity_id: str, start: int, end: int) -> dict[str, Any]:
-        """Delete all points of a range, a copy is kept for undo."""
+    async def delete_range(
+        self, entity_id: str, start: int, end: int, field: str = ""
+    ) -> dict[str, Any]:
+        """Delete a range or one attribute in it, a copy is kept for undo."""
         self._require_known(entity_id)
         name = self.settings.measurement(entity_id)
         async with self._edit_lock:
             copy = self.journal.begin(name, "delete")
-            count = 0
+            kept: list[Point] = []
+            count = last = 0
             try:
                 async for points in self.influx.iter_points(name, start, end):
                     copy.add(points)
-                    count += len(points)
+                    last = points[-1].ts
+                    if field:
+                        kept += points
+                        count += sum(
+                            field in p.fields or f"{field}_str" in p.fields
+                            for p in points
+                        )
+                    else:
+                        count += len(points)
             except BaseException:
                 copy.abort()
                 raise
             if not count:
                 copy.abort()
                 raise NotPossible("In diesem Zeitraum gibt es keine Werte.")
-            copy.commit()
-            await self.influx.delete_range(name, start, end)
+            copy.commit(count)
+            # Not beyond the last saved point, new ones may have arrived meanwhile
+            await self.influx.delete_range(name, start, last)
+            await self._write_rest(kept, field)
         return {"count": count}
 
+    async def _write_rest(self, points: list[Point], field: str) -> None:
+        """InfluxDB can't delete a single field, so the other ones are written again."""
+        if not field:
+            return
+        gone = {field, f"{field}_str"}
+        rest = []
+        for point in points:
+            fields = {k: v for k, v in point.fields.items() if k not in gone}
+            if set(fields) - INTERNAL_FIELDS or set(fields) & set(MAIN_FIELDS):
+                rest.append(replace(point, fields=fields))
+        await self._write_points(rest)
+
+    async def _write_points(self, points: list[Point]) -> None:
+        for i in range(0, len(points), WRITE_BATCH):
+            await self.influx.write([to_line(p) for p in points[i : i + WRITE_BATCH]])
+
     async def correct(
-        self, entity_id: str, ts: int, tags: dict[str, str], text: str
+        self, entity_id: str, ts: int, tags: dict[str, str], values: dict[str, str]
     ) -> None:
-        """Overwrite one value, time and tags stay."""
+        """Overwrite values of one point, time and tags stay.
+
+        values contains the new texts by field, the empty name is the value itself.
+        """
         self._require_known(entity_id)
         name = self.settings.measurement(entity_id)
         async with self._edit_lock:
@@ -1069,15 +1282,155 @@ class Service:
             if not points:
                 raise NotPossible("Diesen Wert gibt es nicht mehr.")
             point = points[0]
-            known = self.settings.entities.get(entity_id, {}).get("numbers", {})
-            fields = corrected_fields(point.fields, text, known)
+            fields: dict[str, Any] = {}
+            for field, text in values.items():
+                if not field:
+                    known = self.settings.entities.get(entity_id, {}).get("numbers", {})
+                    fields |= corrected_fields(point.fields, text, known)
+                elif field in point.fields and field not in INTERNAL_FIELDS:
+                    fields |= corrected_attribute(point.fields, field, text)
+                else:
+                    raise NotPossible("Diesen Wert gibt es nicht mehr.")
+            if not fields:
+                return
+            for key in point.int_fields & set(fields):
+                if fields[key] != int(fields[key]):
+                    raise InvalidSettings("Hier gehen in InfluxDB nur ganze Zahlen.")
             copy = self.journal.begin(name, "correct")
             copy.add([point])
             copy.commit()
             fields[FIELD_CORRECTED] = True
-            await self.influx.write(
-                [to_line(Point(name, point.tags, fields, ts, point.int_fields))]
+            await self._write_points(
+                [Point(name, point.tags, fields, ts, point.int_fields)]
             )
+
+    # --- numbers of texts -------------------------------------------------
+
+    def _mapped(self, entity_id: str) -> dict[str, float]:
+        if self.settings.rules(entity_id).store == STORE_TEXT:
+            return {}
+        numbers = self.settings.entities.get(entity_id, {}).get("numbers", {})
+        return {text: n for text, n in numbers.items() if n is not None}
+
+    async def _differing(self, name: str, numbers: dict[str, float]) -> int:
+        """Stored texts with another number than the present one."""
+        types = await self.influx.fields(name)
+        if types.get(FIELD_STATE) != "string":
+            return 0
+        count = 0
+        for text, number in numbers.items():
+            state = f"{ident(FIELD_STATE)} = {quoted(text)}"
+            same = f'{state} AND "{FIELD_VALUE}" = {float(number)!r}'
+            count += await self.influx.count_field(name, FIELD_STATE, state)
+            count -= await self.influx.count_field(name, FIELD_STATE, same)
+        return count
+
+    async def stored_numbers(self, entity_id: str) -> dict[str, Any]:
+        """How many stored values have another number than their text has now."""
+        self._require_known(entity_id)
+        name = self.settings.measurement(entity_id)
+        return {"count": await self._differing(name, self._mapped(entity_id))}
+
+    async def rewrite_numbers(self, entity_id: str) -> dict[str, Any]:
+        """Give stored texts their present number, a copy is kept for undo."""
+        self._require_known(entity_id)
+        name = self.settings.measurement(entity_id)
+        async with self._edit_lock:
+            copy = self.journal.begin(name, "numbers")
+            changed: list[Point] = []
+            try:
+                for text, number in self._mapped(entity_id).items():
+                    condition = f" AND {ident(FIELD_STATE)} = {quoted(text)}"
+                    async for points in self.influx.iter_points(
+                        name, 0, time.time_ns(), condition
+                    ):
+                        found = [p for p in points if p.fields.get(FIELD_VALUE) != number]
+                        copy.add(found)
+                        changed += [
+                            replace(p, fields={FIELD_VALUE: float(number)}) for p in found
+                        ]
+            except BaseException:
+                copy.abort()
+                raise
+            if not changed:
+                copy.abort()
+                return {"count": 0}
+            copy.commit()
+            await self._write_points(changed)
+        return {"count": len(changed)}
+
+    def _proposed(self, entity_id: str) -> dict[str, float | None] | None:
+        """Numbers as they would be assigned today, None if nothing changes."""
+        old = self.settings.entities.get(entity_id, {}).get("numbers", {})
+        attributes = self.states.get(entity_id, {}).get("attributes", {})
+        fresh = StateNumbers({})
+        for text in old:
+            fresh.get(text, entity_id.partition(".")[0], attributes)
+        new = old | {
+            text: number for text, number in fresh.known.items() if number is not None
+        }
+        # None is a decision of the user
+        new |= {text: None for text, number in old.items() if number is None}
+        return new if any(new[text] != number for text, number in old.items()) else None
+
+    def number_proposals(self) -> list[dict[str, Any]]:
+        """Entities whose numbers would be different today."""
+        return [
+            {
+                "id": entity_id,
+                "name": str(
+                    self.states.get(entity_id, {})
+                    .get("attributes", {})
+                    .get("friendly_name")
+                    or entity_id
+                ),
+                "old": record["numbers"],
+                "new": new,
+            }
+            for entity_id, record in sorted(self.settings.entities.items())
+            if record.get("numbers") and (new := self._proposed(entity_id))
+        ]
+
+    async def adopt_proposals(
+        self, entity_ids: list[str], stored: bool
+    ) -> dict[str, Any]:
+        """Take over the proposed numbers, on request for stored values as well."""
+        entities = count = 0
+        for entity_id in entity_ids:
+            if (new := self._proposed(entity_id)) is None:
+                continue
+            self.settings.entity(entity_id)["numbers"] = new
+            self._reconfigure(entity_id)
+            self.settings.save()
+            entities += 1
+            if stored:
+                count += (await self.rewrite_numbers(entity_id))["count"]
+        return {"entities": entities, "count": count}
+
+    async def _replace_range(
+        self, name: str, gone: list[Point], restored: list[Point]
+    ) -> None:
+        """Replace many points at once, deleting them one by one takes minutes."""
+
+        def key(point: Point) -> tuple[int, tuple[tuple[str, str], ...]]:
+            return point.ts, tuple(sorted(point.tags.items()))
+
+        times = [point.ts for point in gone]
+        removed = {key(point) for point in gone}
+        kept: list[Point] = []
+        # If this is interrupted, the copy can be restored like any deletion
+        copy = self.journal.begin(name, "delete")
+        try:
+            async for points in self.influx.iter_points(name, min(times), max(times)):
+                copy.add(points)
+                kept += [point for point in points if key(point) not in removed]
+        except BaseException:
+            copy.abort()
+            raise
+        entry = copy.commit()
+        await self.influx.delete_range(name, min(times), max(times))
+        await self._write_points(kept + restored)
+        self.journal.remove(entry.id)
 
     async def undo(self, entity_id: str, entry_id: str) -> dict[str, Any]:
         """Restore the points of an intervention."""
@@ -1087,11 +1440,20 @@ class Service:
             if entry is None or entry.measurement != name:
                 raise NotPossible("Dieser Eingriff lässt sich nicht mehr zurücknehmen.")
             points = await asyncio.to_thread(self.journal.points, entry)
+            changed = []
             if entry.action == "correct":
                 # Removes the mark of the correction as well
-                await self.influx.delete_points(name, [(p.ts, p.tags) for p in points])
-            for i in range(0, len(points), 5000):
-                await self.influx.write([to_line(p) for p in points[i : i + 5000]])
+                changed = points
+            elif entry.action == "numbers":
+                # Only a new point can be without number again
+                changed = [p for p in points if FIELD_VALUE not in p.fields]
+            if len(changed) > SINGLE_DELETES:
+                await self._replace_range(name, changed, points)
+                self.journal.remove(entry_id)
+                return {"count": len(points)}
+            if changed:
+                await self.influx.delete_points(name, [(p.ts, p.tags) for p in changed])
+            await self._write_points(points)
             self.journal.remove(entry_id)
         return {"count": len(points)}
 
@@ -1102,6 +1464,32 @@ def _readable(value: Any) -> Any:
         return value
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= 300 else text[:300] + "…"
+
+
+def _field_names(field: str, types: dict[str, str]) -> list[str]:
+    """Stored fields of the value itself or of an attribute."""
+    if not field:
+        return [name for name in MAIN_FIELDS if name in types]
+    # "231 V" is stored as number and as text, the number can be drawn
+    return [field] if field in types else [f"{field}_str"]
+
+
+def corrected_attribute(
+    fields: dict[str, Any], name: str, text: str
+) -> dict[str, float | str]:
+    """New value of an attribute, its type stays."""
+    text = single_line(text.strip())
+    if not text:
+        raise InvalidSettings("Bitte einen Wert eingeben.")
+    if isinstance(fields[name], str):
+        return {name: text}
+    try:
+        number = float(text.replace(",", "."))
+    except ValueError:
+        number = float("inf")
+    if not abs(number) < float("inf"):
+        raise InvalidSettings(f"{name}: Bitte eine Zahl eingeben.")
+    return {name: number}
 
 
 def corrected_fields(

@@ -18,6 +18,9 @@ _LOGGER = logging.getLogger(__name__)
 TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5)
 CHUNK = 10_000
 DAY_NS = 86_400 * 1_000_000_000
+# Slots of a chart, larger ranges are reduced to the extremes of each slot
+CHART_WIDTH = 500
+TEXTS_PER_CHART = 30
 
 _FIELD_ORDER = {"float": 0, "integer": 1, "string": 2, "boolean": 3}
 
@@ -193,90 +196,232 @@ class InfluxV1:
     def _range(start: int, end: int) -> str:
         return f"time >= {int(start)} AND time <= {int(end)}"
 
-    async def summary(self, measurement: str, start: int, end: int) -> dict[str, Any]:
+    async def fields(self, measurement: str) -> dict[str, str]:
+        """All fields that were ever written, with their type."""
+        return await self._field_types(measurement)
+
+    async def extent(self, measurement: str, names: list[str]) -> tuple[int, int] | None:
+        """Times of the first and the last value of some fields."""
+        keys = ",".join(map(ident, names))
+        results = await self.query(
+            ";".join(
+                f"SELECT {keys} FROM {ident(measurement)} ORDER BY time {order} LIMIT 1"
+                for order in ("ASC", "DESC")
+            )
+        )
+        found = [x["series"][0]["values"][0][0] for x in results if x.get("series")]
+        return (found[0], found[1]) if len(found) == 2 else None
+
+    async def summary(
+        self, measurement: str, names: list[str], start: int, end: int
+    ) -> dict[str, Any]:
         """First, last, smallest, largest value and number of points.
 
-        A change of "store as" can spread the values over several fields.
+        names are the fields of one value: a change of "store as" can spread it
+        over several fields, texts mostly have a number too.
         """
-        types = await self._field_types(measurement)
-        known = [name for name in ("value", "value_bool", "state") if name in types]
         result: dict[str, Any] = {"count": 0, "first": None, "last": None}
         result |= {"min": None, "max": None, "chart": []}
+        types = await self._field_types(measurement)
+        known = [name for name in names if name in types]
         if not known:
             return result
         where = f"FROM {ident(measurement)} WHERE {self._range(start, end)}"
         keys = ",".join(map(ident, known))
+        numbers = [n for n in known if types[n] in ("float", "integer")]
         statements = [
             f"SELECT {keys} {where} ORDER BY time {order} LIMIT 1"
             for order in ("ASC", "DESC")
         ]
         statements += [f"SELECT count({ident(name)}) {where}" for name in known]
-        numeric = types.get("value") in ("float", "integer")
-        if numeric:
-            statements.append(f"SELECT min(value),max(value) {where}")
+        if numbers:
+            key = ident(numbers[0])
+            statements.append(f"SELECT min({key}),max({key}) {where}")
         rows = [
             answer["series"][0]["values"][0] if answer.get("series") else None
             for answer in await self.query(";".join(statements))
         ]
+
+        def text_and_number(row: list[Any]) -> tuple[float | None, str | None]:
+            number = text = None
+            for value in row:
+                if isinstance(value, str):
+                    text = value
+                elif value is not None and number is None:
+                    number = int(value) if isinstance(value, bool) else value
+            return number, text
+
         for key, row in (("first", rows[0]), ("last", rows[1])):
             if row:
-                found = dict(zip(known, row[1:], strict=True))
-                value = found.get("value")
-                if value is None and found.get("value_bool") is not None:
-                    value = int(found["value_bool"])
-                result[key] = {"t": row[0], "v": value, "s": found.get("state")}
+                number, text = text_and_number(row[1:])
+                result[key] = {"t": row[0], "v": number, "s": text}
         counts = {
             name: rows[2 + i][1] if rows[2 + i] else 0 for i, name in enumerate(known)
         }
-        numbers = counts.get("value", 0) + counts.get("value_bool", 0)
+        texts = [name for name in known if types[name] == "string"]
+        with_text = sum(counts[name] for name in texts)
+        with_number = sum(counts[name] for name in known if name not in texts)
         # Most texts have a number too and must not count twice
-        result["count"] = max(numbers, counts.get("state", 0))
-        if numeric and (row := rows[-1]):
-            result["min"], result["max"] = row[1:]
-        if numbers:
-            fields = [n for n in known if n != "state" and counts[n]]
-            for name in fields:
-                result["chart"] += await self._chart(
-                    measurement, name, start, end, counts[name]
-                )
-            result["chart"].sort(key=lambda point: point[0])
+        result["count"] = max(with_number, with_text)
+        if numbers and rows[-1]:
+            result["min"], result["max"] = rows[-1][1:]
+        if 0 < with_number + with_text <= 4 * CHART_WIDTH:
+            answer = await self.query(f"SELECT {keys} {where} ORDER BY time")
+            for row in answer[0]["series"][0]["values"]:
+                number, text = text_and_number(row[1:])
+                # The text is the original, its number can have changed
+                result["chart"].append((row[0], number if text is None else text))
+            result["count"] = len(result["chart"])
+            return result
+        slot = max(1, (end - start) // CHART_WIDTH)
+        for name in texts:
+            if counts[name]:
+                result["chart"] += await self._text_chart(where, name, slot)
+        taken = {point[0] // slot for point in result["chart"]}
+        for name in known:
+            if name not in texts and counts[name]:
+                chart = await self._number_chart(where, name, types[name], slot)
+                result["chart"] += [p for p in chart if p[0] // slot not in taken]
+        result["chart"] = sorted(
+            ((max(ts, start), value) for ts, value in result["chart"]),
+            key=lambda point: point[0],
+        )
         return result
 
-    async def _chart(
-        self,
-        measurement: str,
-        name: str,
-        start: int,
-        end: int,
-        count: int,
-        width: int = 500,
+    async def _number_chart(
+        self, where: str, name: str, kind: str, slot: int
     ) -> list[tuple[int, float]]:
-        """Values for the chart, large ranges as minimum and maximum per slot."""
-        key, source = ident(name), ident(measurement)
-        where = self._range(start, end)
-        if count <= 3 * width:
-            results = await self.query(
-                f"SELECT {key} FROM {source} WHERE {where} ORDER BY time"
-            )
-            return [
-                (row[0], float(row[1]))
-                for series in results[0].get("series", [])
-                for row in series["values"]
-                if row[1] is not None
-            ]
-        slot = max(1, (end - start) // width)
+        """Large ranges as minimum and maximum per slot."""
+        key = ident(name)
+        if kind == "boolean":
+            # No minimum for true/false
+            ends = await self._ends(where, name, slot)
+            return [(time, int(value)) for time, value in ends]
         results = await self.query(
-            f"SELECT min({key}),max({key}) FROM {source} WHERE {where}"
-            f" GROUP BY time({slot}ns) fill(none)"
+            f"SELECT min({key}),max({key}) {where} GROUP BY time({slot}ns) fill(none)"
         )
         points: list[tuple[int, float]] = []
         for series in results[0].get("series", []):
             for time, low, high in series["values"]:
-                time = max(time, start)
                 points.append((time, float(low)))
                 if high != low:
                     points.append((time + slot // 2, float(high)))
         return points
+
+    async def _ends(self, where: str, name: str, slot: int) -> list[tuple[int, Any]]:
+        key = ident(name)
+        results = await self.query(
+            f"SELECT first({key}),last({key}) {where} GROUP BY time({slot}ns) fill(none)"
+        )
+        return [
+            point
+            for series in results[0].get("series", [])
+            for time, first, last in series["values"]
+            for point in ((time, first), (time + slot - 1, last))
+        ]
+
+    async def _text_chart(
+        self, where: str, name: str, slot: int
+    ) -> list[tuple[int, str]]:
+        """Large ranges of texts: first, last and all short ones between them."""
+        key = ident(name)
+        points = await self._ends(where, name, slot)
+        results = await self.query(f"SELECT count(distinct({key})) {where}")
+        if results[0]["series"][0]["values"][0][1] > TEXTS_PER_CHART:
+            return points
+        results = await self.query(
+            f"SELECT distinct({key}) {where} GROUP BY time({slot}ns) fill(none)"
+        )
+        found: dict[int, list[str]] = {}
+        for series in results[0].get("series", []):
+            for time, value in series["values"]:
+                found.setdefault(time, []).append(value)
+        ends = dict(points)
+        for time, values in found.items():
+            shown = {ends.get(time), ends.get(time + slot - 1)}
+            between = [value for value in values if value not in shown]
+            points += [
+                (time + slot * (i + 1) // (len(between) + 1) - 1, value)
+                for i, value in enumerate(between)
+            ]
+        return points
+
+    async def field_times(
+        self, measurement: str, names: list[str], start: int, end: int, limit: int
+    ) -> list[int]:
+        """Times of the newest values of some fields."""
+        results = await self.query(
+            f"SELECT {','.join(map(ident, names))} FROM {ident(measurement)}"
+            f" WHERE {self._range(start, end)} ORDER BY time DESC LIMIT {int(limit)}"
+        )
+        return [
+            row[0] for series in results[0].get("series", []) for row in series["values"]
+        ]
+
+    async def count_field(self, measurement: str, name: str, condition: str) -> int:
+        """Number of values under a condition."""
+        results = await self.query(
+            f"SELECT count({ident(name)}) FROM {ident(measurement)} WHERE {condition}"
+        )
+        series = results[0].get("series")
+        return series[0]["values"][0][1] if series else 0
+
+    async def facts(self) -> dict[str, Any]:
+        """What the database tells about itself."""
+        name = self.connection.database
+        database = ident(name)
+        policies, measurements, series = [
+            answer.get("series", [{}])[0]
+            for answer in await self.query(
+                f"SHOW RETENTION POLICIES ON {database};"
+                f"SHOW MEASUREMENT CARDINALITY ON {database};"
+                f"SHOW SERIES CARDINALITY ON {database}"
+            )
+        ]
+        columns = policies.get("columns", [])
+        rows = [dict(zip(columns, row, strict=True)) for row in policies["values"]]
+        policy = next((row for row in rows if row["default"]), {})
+        result = {
+            "database": name,
+            "policy": policy.get("name"),
+            "retention": policy.get("duration"),
+            "measurements": measurements.get("values", [[0]])[0][0],
+            "series": series.get("values", [[0]])[0][0],
+        }
+        ends: list[int] = []
+        for order in ("ASC", "DESC"):
+            answer = await self.query(f"SELECT * FROM /.*/ ORDER BY time {order} LIMIT 1")
+            times = [x["values"][0][0] for x in answer[0].get("series", [])]
+            if times:
+                ends.append(min(times) if order == "ASC" else max(times))
+        result["first"], result["last"] = ends if len(ends) == 2 else (None, None)
+        return result | await self._size(name)
+
+    async def _size(self, database: str) -> dict[str, Any]:
+        """Size on disk. Only for users who may read the internal database."""
+
+        async def size(back: str) -> int | None:
+            results = await self.query(
+                'SELECT sum("size") FROM (SELECT last("diskBytes") AS "size"'
+                f' FROM "_internal".."shard" WHERE "database" = {text(database)}'
+                f" AND time > now() - {back} AND time <= now() - {back} + 10m"
+                ' GROUP BY "id")'
+            )
+            series = results[0].get("series")
+            return int(series[0]["values"][0][1]) if series else None
+
+        try:
+            now = await size("10m")
+        except InfluxUnreachable:
+            raise
+        except InfluxError as err:
+            return {"size": None, "size_error": str(err)}
+        # InfluxDB keeps these numbers for seven days
+        for back, days in (("6d", 6), ("1d", 1)):
+            before = await size(back) if now is not None else None
+            if before is not None:
+                return {"size": now, "growth": (now - before) / days, "days": days}
+        return {"size": now, "growth": None}
 
     async def points(
         self,
@@ -285,6 +430,7 @@ class InfluxV1:
         end: int,
         limit: int | None = None,
         newest_first: bool = False,
+        condition: str = "",
     ) -> list[Point]:
         """Complete points incl. tags, exactly as stored."""
         types = await self._field_types(measurement)
@@ -292,7 +438,7 @@ class InfluxV1:
         suffix = f" LIMIT {int(limit)}" if limit else ""
         results = await self.query(
             f"SELECT * FROM {ident(measurement)} WHERE {self._range(start, end)}"
-            f" GROUP BY * ORDER BY time {order}{suffix}"
+            f"{condition} GROUP BY * ORDER BY time {order}{suffix}"
         )
         integers = frozenset(name for name, kind in types.items() if kind == "integer")
         found: list[Point] = []
@@ -310,18 +456,18 @@ class InfluxV1:
         return found[:limit] if limit else found
 
     async def iter_points(
-        self, measurement: str, start: int, end: int
+        self, measurement: str, start: int, end: int, condition: str = ""
     ) -> AsyncIterator[list[Point]]:
         """All points of a range in portions, oldest first."""
         while start <= end:
-            chunk = await self.points(measurement, start, end, CHUNK)
+            chunk = await self.points(measurement, start, end, CHUNK, condition=condition)
             if not chunk:
                 return
             if len(chunk) == CHUNK:
                 # Several series can share the last timestamp, fetch it as a whole
                 last = chunk[-1].ts
                 chunk = [point for point in chunk if point.ts < last]
-                chunk += await self.points(measurement, last, last)
+                chunk += await self.points(measurement, last, last, condition=condition)
             yield chunk
             start = chunk[-1].ts + 1
             await asyncio.sleep(0)

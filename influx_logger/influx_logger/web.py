@@ -12,7 +12,7 @@ from aiohttp import web
 
 from .ha import HomeAssistantError
 from .influx_v1 import InfluxError
-from .service import InvalidSettings, NotPossible, Service
+from .service import LIST_LIMIT, InvalidSettings, NotPossible, Service
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +58,11 @@ def _json(data: Any = None) -> web.Response:
     return response
 
 
+def _nanoseconds(start: Any, end: Any) -> tuple[int, int]:
+    """Range in milliseconds, the last one belongs to it as a whole."""
+    return int(start) * 1_000_000, int(end) * 1_000_000 + 999_999
+
+
 @routes.get("/")
 async def _index(_: web.Request) -> web.StreamResponse:
     return web.FileResponse(STATIC / "index.html")
@@ -70,7 +75,49 @@ async def _status(request: web.Request) -> web.Response:
 
 @routes.get("/api/entities")
 async def _entities(request: web.Request) -> web.Response:
-    return _json(request.app[SERVICE].entities())
+    opened = request.query.get("open", "")
+    return _json(
+        request.app[SERVICE].entities(None if opened == "all" else set(opened.split(",")))
+    )
+
+
+@routes.post("/api/entities/{id}/attribute")
+async def _attribute(request: web.Request) -> web.Response:
+    data = await request.json()
+    request.app[SERVICE].set_attribute(
+        request.match_info["id"], str(data["name"]), bool(data["on"])
+    )
+    return _json()
+
+
+@routes.get("/api/entities/{id}/numbers")
+async def _stored_numbers(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].stored_numbers(request.match_info["id"]))
+
+
+@routes.post("/api/entities/{id}/numbers")
+async def _rewrite_numbers(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].rewrite_numbers(request.match_info["id"]))
+
+
+@routes.get("/api/numbers")
+async def _proposals(request: web.Request) -> web.Response:
+    return _json(request.app[SERVICE].number_proposals())
+
+
+@routes.post("/api/numbers")
+async def _adopt_proposals(request: web.Request) -> web.Response:
+    data = await request.json()
+    return _json(
+        await request.app[SERVICE].adopt_proposals(
+            [str(x) for x in data["ids"]], bool(data.get("stored"))
+        )
+    )
+
+
+@routes.get("/api/database")
+async def _database(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].database())
 
 
 @routes.get("/api/entities/{id}")
@@ -103,10 +150,18 @@ async def _rename(request: web.Request) -> web.Response:
 
 @routes.get("/api/entities/{id}/values")
 async def _values(request: web.Request) -> web.Response:
-    start, end = int(request.query["from"]), int(request.query["to"])
+    query = request.query
+    mark = None
+    if "mark_from" in query:
+        mark = _nanoseconds(query["mark_from"], query["mark_to"])
     return _json(
         await request.app[SERVICE].values(
-            request.match_info["id"], start * 1_000_000, end * 1_000_000 + 999_999
+            request.match_info["id"],
+            *_nanoseconds(query["from"], query["to"]),
+            field=query.get("field", ""),
+            mark=mark,
+            limit=int(query.get("limit", LIST_LIMIT)),
+            everything=query.get("all") == "1",
         )
     )
 
@@ -127,18 +182,22 @@ async def _history_adopt(request: web.Request) -> web.Response:
 async def _delete(request: web.Request) -> web.Response:
     service, entity_id = request.app[SERVICE], request.match_info["id"]
     data = await request.json()
+    field = str(data.get("field") or "")
     if "points" in data:
         targets = [(int(p["time"]), dict(p["tags"])) for p in data["points"]]
-        return _json(await service.delete_points(entity_id, targets))
-    start, end = int(data["from"]) * 1_000_000, int(data["to"]) * 1_000_000 + 999_999
-    return _json(await service.delete_range(entity_id, start, end))
+        return _json(await service.delete_points(entity_id, targets, field))
+    start, end = _nanoseconds(data["from"], data["to"])
+    return _json(await service.delete_range(entity_id, start, end, field))
 
 
 @routes.post("/api/entities/{id}/correct")
 async def _correct(request: web.Request) -> web.Response:
     data = await request.json()
     await request.app[SERVICE].correct(
-        request.match_info["id"], int(data["time"]), data["tags"], str(data["value"])
+        request.match_info["id"],
+        int(data["time"]),
+        data["tags"],
+        {str(field): str(text) for field, text in data["values"].items()},
     )
     return _json()
 

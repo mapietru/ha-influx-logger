@@ -8,7 +8,8 @@ Laufzeit in der App eingestellt, Home Assistant muss dafür nie neu starten.
 1. App starten und in der Seitenleiste öffnen. Fehlt der Eintrag dort, in den
    App-Details „In Seitenleiste anzeigen“ einschalten.
 2. Unter **Vorgaben** Adresse, Datenbank, Benutzer und Passwort eintragen und
-   **Zugriff prüfen** drücken. Fehlt die Datenbank, bietet die App an, sie anzulegen.
+   **Prüfen und speichern** drücken. Gespeichert wird nur ein Zugang, der funktioniert.
+   Fehlt die Datenbank, bietet die App an, sie anzulegen.
    Das geht nur mit einem Benutzer mit Admin-Rechten, sonst auf dem Datenbankserver:
 
    ```sql
@@ -16,14 +17,16 @@ Laufzeit in der App eingestellt, Home Assistant muss dafür nie neu starten.
    GRANT ALL ON "homeassistant_test" TO "benutzer"
    ```
 
-3. **Speichern** und unter **Entitäten** die ersten Schalter umlegen.
+3. Unter **Entitäten** die ersten Schalter umlegen.
 
 Zum Ausprobieren am besten eine eigene Test-Datenbank nehmen und die bisherige
 InfluxDB-Integration weiterlaufen lassen.
 
 ## Einschalten
 
-- **Schalter in der App.** Er setzt an der Entität in Home Assistant das Label „Influx“.
+- **Schalter in der App.** Er setzt an der Entität in Home Assistant das Label „Influx“ und
+  öffnet ihre Einstellungen. Dort steht, was geschrieben wird, und welche Attribute es gibt.
+  Aufgezeichnet wird sofort.
 - **Label in Home Assistant**, auch für viele Entitäten auf einmal. Die App folgt sofort.
 - **Liste einfügen** unter **Vorgaben**, zum Beispiel den Inhalt einer bisherigen
   YAML-Datei.
@@ -33,6 +36,13 @@ Schalter selbst.
 
 Das Label darf in Home Assistant umbenannt werden, die App folgt. Wird es gelöscht, zeigt die
 App das unter **Status** an.
+
+### Attribute
+
+„+2“ hinter einem Namen heißt: Diese Entität hat zwei zusätzliche Attribute. Ein Klick darauf
+klappt sie auf, der Haken zeichnet sie mit auf. **Attribute** über der Liste klappt alle auf.
+Übliche Attribute wie Einheit oder Geräteklasse zählen nicht mit, sie stehen in den
+Einstellungen der Entität.
 
 ### Werte von vor dem Einschalten
 
@@ -45,11 +55,11 @@ Regeln wie beim Aufzeichnen. Vorhandene Werte bleiben unverändert.
 
 | Einstellung | Wirkung |
 | --- | --- |
-| Nur Änderungen | Jede Änderung sofort. Das ist der Standard. |
-| Sonst wiederholen nach | Bleibt der Wert so lange gleich, wird er erneut geschrieben. Jede Änderung startet die Zeit neu. |
+| Änderungen | Jede Änderung sofort. Das ist der Standard. |
+| Sonst wiederholen | Bleibt der Wert so lange gleich, wird er erneut geschrieben. Jede Änderung startet die Zeit neu. |
 | Mindestdifferenz | Kleinere Änderungen werden übersprungen. Der letzte übersprungene Wert wird vor der nächsten großen Änderung nachgetragen. |
 | Höchstens ein Wert alle | Begrenzt die Datenmenge. Der letzte Wert der Sperrzeit wird danach geschrieben. |
-| Jeder empfangene Wert | Auch gleiche Werte. Dafür fragt die App jede Sekunde nach, wann zuletzt etwas gemeldet wurde. |
+| Jeder Empfang | Auch gleiche Werte. Dafür fragt die App jede Sekunde nach, wann zuletzt etwas gemeldet wurde. |
 | Stufe statt Schräge | Nach längerer Ruhe wird der alte Wert direkt vor der Änderung noch einmal geschrieben. Standard sind 10 Minuten. |
 
 Ein leeres Feld bei einer Entität übernimmt die Vorgabe, eine 0 schaltet sie ab.
@@ -61,7 +71,7 @@ Werte nur mit `force_update: true` an Home Assistant.
 
 | Speichern als | Felder in InfluxDB |
 | --- | --- |
-| Automatisch | Zahl in `value`. Text in `state`, dazu eine Zahl in `value`, wenn es eine gibt. |
+| Standard | Zahl in `value`. Text in `state`, dazu eine Zahl in `value`, wenn es eine gibt. |
 | Nur Zahl | nur `value` |
 | Nur Text | nur `state` |
 | Boolean | `value_bool` mit `true` oder `false`, nur für Zustände wie Ein und Aus |
@@ -70,18 +80,42 @@ Boolean hat ein eigenes Feld, weil InfluxDB in `value` nur Zahlen annimmt, sobal
 stehen. Mittelwerte sind mit `true` und `false` nicht möglich, für Grafana ist die Zahl
 meistens besser.
 
-**Zahl zu jedem Text:** Ein und Aus, offen und zu und ähnliche Paare sind wie in Home
-Assistant 1 und 0. Hat eine Entität eine feste Liste von Zuständen, zählt die App in deren
-Reihenfolge ab 0, sonst vergibt sie neue Zahlen ab 2. In den Einstellungen der Entität lassen
-sich die Zahlen ändern, das gilt für neue Werte. Zeitstempel und Entitäten mit sehr vielen
-verschiedenen Texten werden nur als Text gespeichert.
+**Zahl zu jedem Text:** Bekannte Paare wie Ein und Aus oder offen und zu sind wie in Home
+Assistant 1 und 0, auch auf Deutsch. Hat eine Entität eine feste Liste von Zuständen, zählt die
+App in deren Reihenfolge ab 0. Alle anderen Texte bekommen erst dann eine Zahl, wenn du sie in
+den Einstellungen der Entität einträgst.
 
-## Werte ansehen, korrigieren und löschen
+Mehrere Zahlen werden zusammen gespeichert und gelten für neue Werte. Haben vorhandene Werte
+noch eine andere Zahl, nennt die App ihre Anzahl und passt sie mit **Anpassen** an.
 
-Unter **Verlauf** Zeitraum wählen. Korrigieren ändert nur den Wert, der Zeitstempel bleibt.
+Version 0.2.0 hat manchen Texten unpassende Zahlen gegeben. Unter **Vorgaben** steht dann
+**Zahlen zu Texten neu bestimmen** mit alter und neuer Zahl je Entität.
+
+## Verlauf
+
+- **Wert oder Attribut:** Graph, Liste und Korrektur zeigen immer genau eines davon.
+- **Zeitraum:** „Alles“ reicht vom ersten bis zum letzten Wert. Die Pfeile blättern um die
+  gewählte Zeitspanne, zum Beispiel einen Tag.
+- **Bereich markieren:** im Graph mit Maus oder Finger ziehen. Die Liste zeigt dann genau diese
+  Werte, zum Hineinzoomen, Korrigieren oder Löschen. Ein Klick markiert die Stelle darunter.
+- **Korrigieren** ändert den Wert und die Attribute eines Zeitpunkts, der Zeitstempel bleibt.
+- **Löschen** entfernt den ganzen Zeitpunkt. Ist ein Attribut gewählt, verschwindet nur dieses.
+
 Vor jedem Eingriff sichert die App die alten Werte, 30 Tage lang lassen sie sich unter
 **Letzte Eingriffe** zurückholen. Verlauf, Statistik und Energie-Dashboard in Home
 Assistant bleiben unberührt.
+
+## Datenbank im Blick
+
+**Status** zeigt Aufbewahrung, Größe, Zuwachs, Anzahl der Measurements, ältesten und neuesten
+Wert. Löscht InfluxDB alte Werte von selbst, steht das dort in Rot. Die Größe darf nur lesen, wer
+Zugriff auf die interne Datenbank hat. Dazu einmal als Admin auf dem Datenbankserver:
+
+```sql
+GRANT READ ON "_internal" TO "benutzer"
+```
+
+InfluxDB behält diese Angaben sieben Tage, der Zuwachs ist der Schnitt der letzten Tage.
 
 ## Wenn etwas ausfällt
 
@@ -116,7 +150,7 @@ den `tags_attributes` `friendly_name` und `device_name`:
 
 **Zurück zur Integration von Home Assistant:** Entitäten dort eintragen und die App beenden.
 Mit den Einstellungen oben schreibt sie in dieselben Reihen weiter. Nicht fortgesetzt werden
-`value_bool`, Zahlen zu eigenen Texten und Entitäten mit eigenem „Name in InfluxDB“.
+`value_bool`, Zahlen zu Texten und Entitäten mit eigenem „Name in InfluxDB“.
 
 ## Direktlink
 
