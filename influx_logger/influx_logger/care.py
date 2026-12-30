@@ -1,0 +1,1253 @@
+"""Jobs that change stored values: take over, condense, correct, delete.
+
+All of them work the same way: a preview, then one job at a time with a copy of
+everything that is changed, and undo from the log.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import asdict, dataclass, replace
+import logging
+from pathlib import Path
+import shutil
+from statistics import median
+import time
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .condense import CARRY_NS, SLOTS, Condenser
+from .errors import NotPossible
+from .guard import is_counter
+from .influx_v1 import InfluxError, InfluxUnreachable, InfluxV1, ident
+from .journal import Entry, JournalWriter
+from .lineproto import Point, single_line, to_line
+from .rules import (
+    FIELD_BOOL,
+    FIELD_CORRECTED,
+    FIELD_MAX,
+    FIELD_MIN,
+    FIELD_STATE,
+    FIELD_VALUE,
+    NO_VALUE_STATES,
+    SECOND,
+    STORE_BOOL,
+    build_tags,
+    entity_kind,
+    pair_number,
+)
+from .settings import InvalidSettings
+from .sources import (
+    HOUR_NS,
+    CsvFile,
+    DatabaseSource,
+    Fields,
+    MemorySource,
+    Range,
+    SourceError,
+    plain_number,
+    statistics_rows,
+    utc_iso,
+)
+
+if TYPE_CHECKING:
+    from .service import Service
+
+_LOGGER = logging.getLogger(__name__)
+
+DAY_NS = 24 * HOUR_NS
+WEEK_NS = 7 * DAY_NS
+MAIN = (FIELD_VALUE, FIELD_BOOL, FIELD_STATE)
+BATCH = 5000
+# How long a job waits for a database that is away
+PATIENCE = (2, 5, 10, 30, 60, 60, 120, 120)
+# Never fill the disk of Home Assistant with copies
+SPACE_LEFT = 500_000_000
+BYTES_PER_POINT = 25
+# Without a value for so many hours a stored history has a gap
+GAP_HOURS = 3
+OVERLAP_DAYS = 30
+OUTLIER_LIMIT = 1000
+# An outlier is over after this time, otherwise the value has really changed
+SPIKE_NS = 600 * SECOND
+UPLOAD_LIMIT = 500_000_000
+# Condensing by rule: at night, in whole weeks (younger values day by day)
+RULE_HOURS = range(2, 6)
+FACTORS = (1000, 100, 60, 3.6, 10)
+
+
+@dataclass(slots=True)
+class Job:
+    """The present or the last job."""
+
+    kind: str
+    title: str
+    state: str = "running"
+    done: int = 0
+    total: int = 0
+    text: str = ""
+    error: str = ""
+    # Entry of the log, for undo
+    entry: str = ""
+
+
+class Cancelled(Exception):
+    """The user has stopped the job."""
+
+
+def _day(ts: int) -> str:
+    return time.strftime("%d.%m.%Y", time.localtime(ts / SECOND))
+
+
+def _amount(count: int) -> str:
+    return "1 Wert" if count == 1 else f"{count:,} Werte".replace(",", ".")
+
+
+def _amount_of(count: int) -> str:
+    return "1 Wert" if count == 1 else _amount(count) + "n"
+
+
+def _shrunk(before: int, after: int) -> str:
+    return f"Aus {_amount_of(before)} wurden " + f"{after:,}.".replace(",", ".")
+
+
+def _integer(data: dict[str, Any], key: str) -> int:
+    return int(data[key])
+
+
+def _decimal(data: dict[str, Any], key: str, default: float | None) -> float | None:
+    value = data.get(key)
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidSettings("Bitte eine Zahl eingeben.")
+    if not abs(value) < 1e15:
+        raise InvalidSettings("Die Zahl ist zu groß.")
+    return float(value)
+
+
+class Care:
+    """Runs the jobs."""
+
+    def __init__(self, service: Service, data: Path) -> None:
+        self._service = service
+        self._data = data
+        self._upload = data / "upload.csv"
+        self._upload.unlink(missing_ok=True)
+        self._upload_id = ""
+        self._csv: tuple[tuple[Any, ...], CsvFile, MemorySource] | None = None
+        self.job: Job | None = None
+        self._cancel = False
+        self._rules_day = ""
+
+    @property
+    def _influx(self) -> InfluxV1:
+        return self._service.influx
+
+    @property
+    def running(self) -> bool:
+        """Is a job at work?"""
+        return self.job is not None and self.job.state == "running"
+
+    def status(self) -> dict[str, Any] | None:
+        """The present or the last job."""
+        return asdict(self.job) if self.job else None
+
+    # --- frame ------------------------------------------------------------
+
+    async def preview(self, data: dict[str, Any]) -> dict[str, Any]:
+        """What a job would do, nothing is changed."""
+        previews: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
+            "import": self._preview_import,
+            "condense": self._preview_condense,
+            "outliers": self._preview_outliers,
+            "change": self._preview_change,
+            "drop": self._preview_drop,
+        }
+        return await previews[data["kind"]](data)
+
+    async def start(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Start a job in the background."""
+        jobs = {
+            "import": ("Daten übernehmen", self._run_import),
+            "condense": ("Werte verdichten", self._run_condense),
+            "outliers": ("Ausreißer entfernen", self._run_outliers),
+            "change": ("Werte ändern", self._run_change),
+            "drop": ("Messreihen löschen", self._run_drop),
+            "undo": ("Rückgängig machen", self._run_undo),
+            "rules": ("Verdichten nach Regel", self._run_rules),
+        }
+        title, run = jobs[data["kind"]]
+        if self.running:
+            raise NotPossible(f"Es läuft noch: {self.job.title}.")
+        self.job = Job(data["kind"], title)
+        self._cancel = False
+        self._service.spawn(self._work(self.job, run, data))
+        return asdict(self.job)
+
+    def cancel(self) -> None:
+        """Stop the present job, what it has done is undone."""
+        if self.running:
+            self._cancel = True
+
+    async def _work(self, job: Job, run: Any, data: dict[str, Any]) -> None:
+        try:
+            async with self._service.edit_lock:
+                job.text = await run(job, data)
+            job.state = "done"
+        except Cancelled:
+            job.state = "cancelled"
+            job.text = "Abgebrochen, alles ist wie vorher."
+        except asyncio.CancelledError:
+            job.state = "failed"
+            raise
+        except (NotPossible, InvalidSettings) as err:
+            job.state, job.error = "failed", str(err)
+        except InfluxError as err:
+            job.state, job.error = "failed", f"InfluxDB: {err}"
+        except Exception as err:
+            _LOGGER.exception("%s failed", job.title)
+            job.state, job.error = "failed", f"Unerwarteter Fehler: {err}"
+        self._service.values_changed()
+
+    def _check(self) -> None:
+        if self._cancel:
+            raise Cancelled
+
+    async def _try(self, call: Callable[..., Awaitable[Any]], *args: Any) -> Any:
+        """Wait for the database instead of giving up in the middle of a job."""
+        for delay in PATIENCE:
+            try:
+                return await call(*args)
+            except InfluxUnreachable as err:
+                _LOGGER.warning("Job waits for InfluxDB: %s", err)
+            await asyncio.sleep(delay)
+        return await call(*args)
+
+    async def _write(self, points: list[Point]) -> None:
+        for i in range(0, len(points), BATCH):
+            lines = [to_line(point) for point in points[i : i + BATCH]]
+            await self._try(self._influx.write, lines)
+
+    def _space(self, expected: int = 0) -> None:
+        free = shutil.disk_usage(self._data).free
+        if free - expected < SPACE_LEFT:
+            raise NotPossible(
+                "Für die Sicherung ist auf dem Datenträger von Home Assistant zu wenig"
+                f" Platz (frei: {free // 1_000_000} MB)."
+            )
+
+    async def _finish(self, copy: JournalWriter, error: BaseException | None) -> None:
+        """After an error everything is put back at once."""
+        entry = copy.commit()
+        if error is None:
+            return
+        if isinstance(error, asyncio.CancelledError):
+            # The app is being stopped, the log offers to undo the half job
+            self._service.journal.mark_interrupted(entry)
+            return
+        self._service.journal.mark_interrupted(entry)
+        await self.restore(entry)
+
+    async def restore(self, entry: Entry, job: Job | None = None) -> int:
+        """Put back what an entry of the log has saved."""
+        journal, influx = self._service.journal, self._influx
+        if entry.tag:
+            await self._try(influx.delete_tagged, entry.measurement, entry.tag)
+        for start, end in entry.ranges:
+            await self._try(influx.delete_range, entry.measurement, start, end)
+        count = 0
+        batches = journal.batches(entry)
+        while batch := await asyncio.to_thread(next, batches, None):
+            await self._write(batch)
+            count += len(batch)
+            if job:
+                job.done += len(batch)
+        journal.remove(entry.id)
+        return entry.count if entry.tag else count
+
+    async def _run_undo(self, job: Job, data: dict[str, Any]) -> str:
+        journal = self._service.journal
+        entries = journal.related(str(data["id"]))
+        if not entries:
+            raise NotPossible("Dieser Eingriff lässt sich nicht mehr zurücknehmen.")
+        own = {entry.id for entry in entries}
+        for entry in entries:
+            if (other := journal.blocked_by(entry)) and other.id not in own:
+                raise NotPossible(
+                    f"Bei {entry.measurement} gab es danach noch einen Eingriff."
+                    " Bitte zuerst den neueren zurücknehmen."
+                )
+        job.total = sum(entry.count for entry in entries)
+        count = 0
+        for entry in entries:
+            if entry.whole:
+                count += await self.restore(entry, job)
+            else:
+                count += await self._service.restore(entry)
+        return f"{_amount(count)} zurückgenommen."
+
+    # --- entities ---------------------------------------------------------
+
+    def _attributes(self, entity_id: str) -> dict[str, Any]:
+        return self._service.states.get(entity_id, {}).get("attributes", {})
+
+    def _is_total(self, entity_id: str) -> bool:
+        """Counters keep their last reading, everything else gets a mean."""
+        attributes = self._attributes(entity_id)
+        return attributes.get("state_class") in (
+            "total",
+            "total_increasing",
+        ) or is_counter(attributes, self._service.settings.rules(entity_id))
+
+    def _is_number(self, entity_id: str) -> bool:
+        state = self._service.states.get(entity_id, {}).get("state", "")
+        attributes = self._attributes(entity_id)
+        if state in NO_VALUE_STATES:
+            return "unit_of_measurement" in attributes or "state_class" in attributes
+        return entity_kind(state, entity_id.partition(".")[0], attributes) == "number"
+
+    # --- take over --------------------------------------------------------
+
+    def receive(self, upload: str, content: bytes, first: bool) -> dict[str, Any]:
+        """A part of a CSV file."""
+        if first:
+            self._upload_id = upload
+            self._csv = None
+            self._upload.unlink(missing_ok=True)
+        elif upload != self._upload_id:
+            raise NotPossible("Die Übertragung wurde unterbrochen, bitte neu wählen.")
+        size = self._upload.stat().st_size if self._upload.exists() else 0
+        if size + len(content) > UPLOAD_LIMIT:
+            raise NotPossible("Die Datei ist größer als 500 MB.")
+        self._space(len(content))
+        with open(self._upload, "ab") as file:
+            file.write(content)
+        return {"size": size + len(content)}
+
+    def _client(self, data: dict[str, Any]) -> InfluxV1:
+        """Access to the source, without an address on the own server."""
+        return self._service.source_client(data)
+
+    async def explore(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Databases, measurements or fields of a source, to choose from."""
+        client = self._client(data.get("connection") or {})
+        result: dict[str, Any] = {}
+        if not client.connection.database:
+            return {
+                "databases": [x for x in await client.databases() if x != "_internal"]
+            }
+        if name := data.get("measurement"):
+            types = await client.fields(str(name))
+            result["fields"] = [name for name in types if not name.startswith("logger_")]
+            return result
+        result["measurements"] = await client.measurements()
+        return result
+
+    async def statistics(self) -> list[dict[str, Any]]:
+        """Entities with long-term statistics in Home Assistant."""
+        found = await self._service.ha.command("recorder/list_statistic_ids")
+        return sorted(
+            (
+                {
+                    "id": x["statistic_id"],
+                    "unit": x.get("display_unit_of_measurement")
+                    or x.get("statistics_unit_of_measurement"),
+                }
+                for x in found
+            ),
+            key=lambda x: x["id"],
+        )
+
+    async def _source(
+        self, data: dict[str, Any]
+    ) -> tuple[DatabaseSource | MemorySource, dict[str, Any]]:
+        """The chosen source and what the UI has to know about it."""
+        entity_id, kind = str(data["entity"]), data.get("source")
+        info: dict[str, Any] = {}
+        source: DatabaseSource | MemorySource
+        if kind == "influx":
+            client = self._client(data.get("connection") or {})
+            name = str(data.get("measurement") or "").strip()
+            if not name:
+                raise SourceError("Bitte die Messreihe der Quelle auswählen.")
+            own = self._influx.connection
+            if (client.connection.url, client.connection.database) == (
+                own.url,
+                own.database,
+            ) and name == self._service.settings.measurement(entity_id):
+                raise SourceError("Quelle und Ziel sind dieselbe Messreihe.")
+            source = DatabaseSource(client, name, str(data.get("field") or ""))
+        elif kind == "csv":
+            file, source = await self._read_csv(data)
+            info = {
+                "columns": file.columns,
+                "time": file.time,
+                "value": file.value,
+                "names": file.names,
+                "skipped": file.skipped,
+            }
+        elif kind == "statistics":
+            statistic = str(data.get("statistic") or entity_id)
+            found = await self._service.ha.command(
+                "recorder/statistics_during_period",
+                start_time=utc_iso(0),
+                statistic_ids=[statistic],
+                period="hour",
+                types=["mean", "min", "max", "state"],
+            )
+            entries = found.get(statistic, [])
+            source = MemorySource(statistics_rows(entries, self._is_total(entity_id)))
+            if not entries:
+                raise SourceError(
+                    f"Home Assistant hat keine Langzeitstatistik von {statistic}."
+                )
+        else:
+            raise SourceError("Unbekannte Quelle.")
+        await source.open()
+        return source, info
+
+    async def _read_csv(self, data: dict[str, Any]) -> tuple[CsvFile, MemorySource]:
+        if not self._upload.exists() or data.get("upload") != self._upload_id:
+            raise SourceError("Bitte eine CSV-Datei auswählen.")
+        zone_name = str(data.get("zone") or "UTC")
+        only = str(data.get("only") or "")
+        key = (self._upload_id, zone_name, data.get("time"), data.get("value"), only)
+        if self._csv and self._csv[0] == key:
+            return self._csv[1], self._csv[2]
+
+        def read() -> tuple[CsvFile, MemorySource]:
+            try:
+                zone = ZoneInfo(zone_name)
+            except (ZoneInfoNotFoundError, ValueError):
+                zone = ZoneInfo("UTC")
+            file = CsvFile(self._upload, zone)
+            for name in ("time", "value"):
+                if (column := data.get(name)) is not None:
+                    if int(column) not in range(len(file.columns)):
+                        raise SourceError("Diese Spalte gibt es nicht.")
+                    if int(column) != getattr(file, name):
+                        setattr(file, name, int(column))
+                        if name == "time":
+                            file.clock = None
+            return file, MemorySource(file.read(only))
+
+        file, source = await asyncio.to_thread(read)
+        self._csv = (key, file, source)
+        return file, source
+
+    async def _free(
+        self, name: str, names: list[str], first: int, last: int, mode: str
+    ) -> list[Range]:
+        """Parts of the source range that may be written."""
+        extent = await self._influx.extent(name, names) if names else None
+        if mode == "replace" or extent is None:
+            return [(first, last)]
+        if mode == "before":
+            return [(first, min(last, extent[0] - 1))] if first < extent[0] else []
+        if mode != "gaps":
+            raise InvalidSettings("Unbekannte Auswahl.")
+        hours: set[int] = set()
+        for field in names:
+            slots = await self._influx.slots(name, field, first, last, 3600)
+            hours |= {ts for ts, _ in slots}
+        result: list[Range] = []
+        begin = max(first, extent[0])
+        if first < extent[0]:
+            result.append((first, min(last, extent[0] - 1)))
+        for hour in sorted(hours):
+            if hour - begin >= GAP_HOURS * HOUR_NS:
+                result.append((begin, hour - 1))
+            begin = max(begin, hour + HOUR_NS)
+        if last > extent[1]:
+            result.append((max(first, extent[1] + 1), last))
+        return result
+
+    async def _plan_import(self, data: dict[str, Any]) -> dict[str, Any]:
+        entity_id = str(data["entity"])
+        self._service.require_known(entity_id)
+        source, info = await self._source(data)
+        name = self._service.settings.measurement(entity_id)
+        types = await self._influx.fields(name)
+        names = [x for x in MAIN if x in types]
+        extent = await source.extent()
+        if extent is None:
+            raise SourceError("In der Quelle gibt es keine Werte.")
+        # Nothing from the future, it would hide the present values
+        first, last = extent[0], min(extent[1], time.time_ns())
+        mode = str(data.get("mode") or "before")
+        ranges = await self._free(name, names, first, last, mode)
+        return {
+            "source": source,
+            "info": info,
+            "name": name,
+            "types": types,
+            "names": names,
+            "first": first,
+            "last": last,
+            "mode": mode,
+            "ranges": ranges,
+            "factor": _decimal(data, "factor", 1.0),
+            "offset": _decimal(data, "offset", 0.0),
+        }
+
+    async def _preview_import(self, data: dict[str, Any]) -> dict[str, Any]:
+        plan = await self._plan_import(data)
+        entity_id = str(data["entity"])
+        source, name, names = plan["source"], plan["name"], plan["names"]
+        first, last = plan["first"], plan["last"]
+        count = await source.count(plan["ranges"])
+        extent = await self._influx.extent(name, names) if names else None
+        replaced = 0
+        if plan["mode"] == "replace" and names:
+            replaced = await self._influx.count(name, names, first, last)
+        checks: list[dict[str, Any]] = [
+            {"text": "Zeitraum der Quelle", "detail": f"{_day(first)} bis {_day(last)}",
+             "ok": True},
+            {"text": "Ziel in InfluxDB", "ok": True,
+             "detail": f"{_day(extent[0])} bis {_day(extent[1])}" if extent
+             else "noch keine Werte"},
+        ]  # fmt: skip
+        hint = None
+        if extent and self._is_number(entity_id):
+            hint = await self._compare(plan, extent, checks)
+        if plan["info"].get("skipped"):
+            checks.append(
+                {
+                    "text": "Zeilen ohne Datum oder Wert",
+                    "detail": f"{plan['info']['skipped']} werden ausgelassen",
+                    "ok": None,
+                }
+            )
+        begin, end = first, last
+        if extent:
+            begin = min(first, extent[0])
+            end = max(last, extent[1])
+            if plan["mode"] == "before" and first < extent[0]:
+                end = min(end, extent[0] + (extent[0] - first) // 2)
+        charts = []
+        if extent:
+            stored = await self._influx.summary(name, names, begin, end)
+            charts.append({"name": "Ziel, schon vorhanden", "points": stored["chart"]})
+        charts.append(
+            {
+                "name": "Quelle",
+                "points": [
+                    (ts, value * plan["factor"] + plan["offset"])
+                    if plain_number(value) is not None
+                    else (ts, value)
+                    for ts, value in await source.chart(begin, end)
+                ],
+            }
+        )
+        return {
+            "count": count,
+            "replaced": replaced,
+            "checks": checks,
+            "factor_hint": hint,
+            "from": begin // 1_000_000,
+            "to": end // 1_000_000,
+            "charts": self._charts(charts),
+            **plan["info"],
+        }
+
+    @staticmethod
+    def _charts(charts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Milliseconds and numbers are enough for drawing."""
+        return [
+            chart
+            | {
+                "points": [
+                    (ts // 1_000_000, value)
+                    for ts, value in chart["points"]
+                    if plain_number(value) is not None
+                ]
+            }
+            for chart in charts
+        ]
+
+    async def _compare(
+        self, plan: dict[str, Any], extent: Range, checks: list[dict[str, Any]]
+    ) -> float | None:
+        """Do both sources show the same where they overlap? Finds a wrong unit."""
+        start = max(plan["first"], extent[0])
+        end = min(plan["last"], extent[1])
+        row: dict[str, Any] = {"text": "Vergleich in der Überschneidung"}
+        checks.append(row)
+        if end > start and plan["types"].get(FIELD_VALUE) in ("float", "integer"):
+            end = min(end, start + OVERLAP_DAYS * DAY_NS)
+            theirs = await plan["source"].hourly(start, end)
+            ours = await self._influx.means(plan["name"], FIELD_VALUE, start, end, 3600)
+            pairs = [
+                (ours[ts], theirs[ts], theirs[ts] * plan["factor"] + plan["offset"])
+                for ts in ours.keys() & theirs.keys()
+            ]
+            if len(pairs) >= 3:
+                size = median(abs(a) for a, _, _ in pairs)
+                off = median(abs(a - c) for a, _, c in pairs)
+                share = off / size if size else (0.0 if off < 1e-9 else 1.0)
+                row["ok"] = share <= 0.05
+                row["detail"] = f"{len(pairs)} Stunden verglichen, Abweichung " + (
+                    f"{share * 100:.1f} %" if share < 10 else "sehr groß"
+                ).replace(".", ",")
+                if row["ok"]:
+                    return None
+                row["detail"] += ", Einheit oder Faktor prüfen"
+                ratios = [a / b for a, b, _ in pairs if abs(b) > 1e-9]
+                ratio = median(ratios) if ratios else 0
+                for factor in FACTORS:
+                    for candidate in (float(factor), 1 / factor):
+                        if ratio and abs(ratio / candidate - 1) < 0.05:
+                            return candidate
+                if ratio and abs(ratio - 1) < 0.05 and plan["factor"] != 1:
+                    return 1.0
+                return None
+        row["ok"] = None
+        row["detail"] = "nicht möglich, bitte die Einheit selbst prüfen"
+        return None
+
+    def _converter(
+        self, entity_id: str, plan: dict[str, Any], attributes: bool
+    ) -> Callable[[Fields], tuple[Fields, frozenset[str]] | None]:
+        """Fields of the source in the format of the target."""
+        types, factor, offset = plan["types"], plan["factor"], plan["offset"]
+        settings = self._service.settings
+        numbers = settings.entities.get(entity_id, {}).get("numbers", {})
+        numeric = self._is_number(entity_id)
+        as_bool = settings.rules(entity_id).store == STORE_BOOL
+
+        def scaled(value: float) -> float:
+            return float(f"{value * factor + offset:.12g}")
+
+        def fits(name: str, value: Any) -> bool:
+            match types.get(name):
+                case "string":
+                    return isinstance(value, str)
+                case "boolean":
+                    return isinstance(value, bool)
+                case None:
+                    return True
+            return not isinstance(value, str)
+
+        def convert(fields: Fields) -> tuple[Fields, frozenset[str]] | None:
+            value, state = fields.get(FIELD_VALUE), fields.get(FIELD_STATE)
+            if value is None:
+                value = fields.get(FIELD_BOOL)
+            if isinstance(value, str):
+                try:
+                    value = float(value)
+                except ValueError:
+                    state, value = state or value, None
+            number: float | None = None
+            if isinstance(value, bool):
+                number = float(value)
+            elif (known := plain_number(value)) is not None:
+                number = scaled(known) if state is None else known
+            if state is not None:
+                state = single_line(str(state))
+                if state in NO_VALUE_STATES:
+                    return None
+                mapped = numbers.get(state, pair_number(state))
+                number = float(mapped) if mapped is not None else number
+            result: Fields = {}
+            if as_bool and number in (0, 1):
+                result[FIELD_BOOL] = bool(number)
+            else:
+                if number is not None:
+                    result[FIELD_VALUE] = number
+                if state is not None and not numeric:
+                    result[FIELD_STATE] = state
+            if attributes:
+                result |= {
+                    key: float(x) if isinstance(x, int) and not isinstance(x, bool) else x
+                    for key, x in fields.items()
+                    if key not in MAIN and not key.startswith("logger_")
+                }
+            result = {key: x for key, x in result.items() if fits(key, x)}
+            if result.keys().isdisjoint(MAIN):
+                return None
+            if FIELD_MIN in fields and FIELD_MAX in fields and FIELD_VALUE in result:
+                low, high = sorted((scaled(fields[FIELD_MIN]), scaled(fields[FIELD_MAX])))
+                result |= {FIELD_MIN: low, FIELD_MAX: high}
+            integers = {
+                key
+                for key, x in result.items()
+                if types.get(key) == "integer" and not isinstance(x, (str, bool))
+            }
+            if any(result[key] != int(result[key]) for key in integers):
+                raise NotPossible(
+                    "Das Ziel speichert nur ganze Zahlen, die Quelle auch Brüche."
+                )
+            return result, frozenset(integers)
+
+        return convert
+
+    async def _run_import(self, job: Job, data: dict[str, Any]) -> str:
+        plan = await self._plan_import(data)
+        entity_id, name = str(data["entity"]), plan["name"]
+        ranges = plan["ranges"]
+        job.total = await plan["source"].count(ranges)
+        if not job.total:
+            raise NotPossible("Hier gibt es nichts zu übernehmen.")
+        convert = self._converter(entity_id, plan, bool(data.get("attributes")))
+        tag = f"import-{time.time_ns() // 1_000_000}"
+        tags = build_tags(entity_id, name, self._attributes(entity_id)) | {"source": tag}
+        note = {
+            "influx": str(data.get("measurement") or ""),
+            "csv": "CSV-Datei",
+            "statistics": "HA-Statistik",
+        }[data["source"]]
+        copy = self._service.journal.begin(name, "import", tag=tag, note=f"aus {note}")
+        job.entry = copy.entry.id
+        error: BaseException | None = None
+        count = 0
+        try:
+            if plan["mode"] == "replace" and plan["names"]:
+                start, end = ranges[0]
+                self._space()
+                async for points in self._influx.iter_points(name, start, end):
+                    self._check()
+                    await asyncio.to_thread(copy.add, points)
+                copy.secure(start, end)
+                await self._try(self._influx.delete_range, name, start, end)
+            copy.span(ranges[0][0], ranges[-1][1])
+            copy.register()
+            async for rows in plan["source"].rows(ranges):
+                self._check()
+                points = []
+                for ts, fields in rows:
+                    if converted := convert(fields):
+                        points.append(Point(name, tags, converted[0], ts, converted[1]))
+                await self._write(points)
+                count += len(points)
+                job.done += len(rows)
+            if not count:
+                raise NotPossible("Keiner der Werte passt zu dieser Entität.")
+            copy.entry.count = count
+        except BaseException as err:
+            error = err
+            raise
+        finally:
+            await self._finish(copy, error)
+        return f"{_amount(count)} übernommen."
+
+    # --- condense ---------------------------------------------------------
+
+    def _condensable(self) -> list[str]:
+        return [x for x in sorted(self._service.loggers) if self._is_number(x)]
+
+    def _plan_condense(self, data: dict[str, Any]) -> tuple[list[str], int, int, int]:
+        days, seconds = _integer(data, "days"), _integer(data, "seconds")
+        if seconds not in SLOTS or not 1 <= days <= 3650:
+            raise InvalidSettings("Unbekannte Auswahl.")
+        entity_id = str(data.get("entity") or "")
+        if entity_id:
+            self._service.require_known(entity_id)
+            if not self._is_number(entity_id):
+                raise NotPossible(
+                    "Nur Messwerte und Zähler lassen sich verdichten, Texte und"
+                    " Schalter bleiben unverändert."
+                )
+        slot = seconds * SECOND
+        end = (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS // slot * slot
+        return [entity_id] if entity_id else self._condensable(), days, seconds, end
+
+    async def _preview_condense(self, data: dict[str, Any]) -> dict[str, Any]:
+        entities, _, seconds, end = self._plan_condense(data)
+        before = after = 0
+        affected = []
+        for entity_id in entities:
+            name = self._service.settings.measurement(entity_id)
+            old = await self._influx.count_field(name, FIELD_VALUE, f"time < {end}")
+            if not old:
+                continue
+            new = await self._influx.slot_count(name, FIELD_VALUE, 0, end - 1, seconds)
+            before += old
+            after += new
+            if old > new:
+                affected.append({"id": entity_id, "before": old, "after": new})
+        result = {
+            "before": before,
+            "after": after,
+            "entities": len(entities),
+            "affected": sorted(affected, key=lambda x: x["after"] - x["before"]),
+            "charts": [],
+        }
+        if affected:
+            result |= await self._example(result["affected"][0]["id"], seconds, end)
+        return result
+
+    async def _example(self, entity_id: str, seconds: int, end: int) -> dict[str, Any]:
+        """The newest hours that would be condensed, before and after."""
+        name = self._service.settings.measurement(entity_id)
+        last = await self._influx.neighbour(name, end, before=True) or end
+        slot = seconds * SECOND
+        start = (last - 36 * slot) // slot * slot
+        points = await self._influx.points(name, start, end - 1, 20_000)
+        condenser = Condenser(seconds, self._is_total(entity_id))
+        condenser.add(points)
+        condensed = condenser.take()
+        charts = [
+            {
+                "name": title,
+                "points": [(p.ts, p.fields.get(FIELD_VALUE)) for p in found],
+            }
+            for title, found in (("vorher", points), ("danach", condensed))
+        ]
+        return {
+            "example": entity_id,
+            "from": start // 1_000_000,
+            "to": (last + slot) // 1_000_000,
+            "charts": self._charts(charts),
+        }
+
+    async def _run_condense(self, job: Job, data: dict[str, Any]) -> str:
+        entities, days, seconds, end = self._plan_condense(data)
+        group = f"condense-{time.time_ns()}"
+        job.total = len(entities)
+        before = after = 0
+        done: list[Entry] = []
+        try:
+            for entity_id in entities:
+                old, new, entry = await self._condense(entity_id, 0, end, seconds, group)
+                before, after = before + old, after + new
+                done += [entry] if entry else []
+                job.done += 1
+        except (Exception, Cancelled):
+            # All or nothing, also with several entities
+            for entry in reversed(done):
+                self._service.journal.mark_interrupted(entry)
+                await self.restore(entry)
+            raise
+        job.entry = done[0].id if done else ""
+        if data.get("rule"):
+            for entity_id in entities:
+                record = self._service.settings.entity(entity_id)
+                record["condense"] = {"days": days, "seconds": seconds, "done": end}
+            self._service.settings.save()
+        if not done:
+            return "Es gab noch nichts zu verdichten." + (
+                " Die Regel gilt ab jetzt." if data.get("rule") else ""
+            )
+        return _shrunk(before, after)
+
+    async def _condense(
+        self, entity_id: str, start: int, end: int, seconds: int, group: str
+    ) -> tuple[int, int, Entry | None]:
+        """Condense one measurement week by week."""
+        influx = self._influx
+        name = self._service.settings.measurement(entity_id)
+        slot = seconds * SECOND
+        first = await self._try(influx.neighbour, name, start, False)
+        if first is None or first >= end:
+            return 0, 0, None
+        condenser = Condenser(seconds, self._is_total(entity_id))
+        copy = self._service.journal.begin(
+            name, "condense", group=group, note=f"auf {seconds // 60} min"
+        )
+        begin = max(start, first // slot * slot)
+        before = after = 0
+        error: BaseException | None = None
+        try:
+            while begin < end:
+                self._check()
+                until = min((begin // WEEK_NS + 1) * WEEK_NS, end)
+                span = f"time >= {begin} AND time < {until}"
+                old = await self._try(influx.count_field, name, FIELD_VALUE, span)
+                if not old:
+                    # Jump over long times without any value
+                    following = await self._try(influx.neighbour, name, until, False)
+                    if following is None:
+                        break
+                    begin = max(until, following // WEEK_NS * WEEK_NS)
+                    continue
+                new = await self._try(
+                    influx.slot_count, name, FIELD_VALUE, begin, until - 1, seconds
+                )
+                if old == new:
+                    condenser.remember(
+                        await self._try(influx.points, name, until - CARRY_NS, until - 1)
+                    )
+                else:
+                    old, new = await self._condense_week(copy, condenser, begin, until)
+                    before, after = before + old, after + new
+                begin = until
+        except BaseException as err:
+            error = err
+            raise
+        finally:
+            if copy.entry.ranges:
+                copy.entry.count = before
+                await self._finish(copy, error)
+            else:
+                copy.abort()
+        return before, after, copy.entry if copy.entry.ranges else None
+
+    async def _condense_week(
+        self, copy: JournalWriter, condenser: Condenser, start: int, end: int
+    ) -> tuple[int, int]:
+        influx, name = self._influx, copy.entry.measurement
+        self._space()
+        async for points in influx.iter_points(name, start, end - 1):
+            self._check()
+            await asyncio.to_thread(copy.add, points)
+            condenser.add(points)
+        before = condenser.before
+        result = condenser.take()
+        if len(result) < before:
+            await asyncio.to_thread(copy.secure, start, end - 1)
+            await self._try(influx.delete_range, name, start, end - 1)
+            await self._write(result)
+        return before, len(result)
+
+    def condense_rules(self) -> list[dict[str, Any]]:
+        """Entities that are condensed automatically."""
+        return [
+            {"id": entity_id, **record["condense"]}
+            for entity_id, record in sorted(self._service.settings.entities.items())
+            if record.get("condense")
+        ]
+
+    def remove_rule(self, entity_id: str | None) -> None:
+        """Stop condensing automatically, for one entity or for all."""
+        for key, record in self._service.settings.entities.items():
+            if entity_id in (None, key):
+                record.pop("condense", None)
+        self._service.settings.save()
+
+    async def _run_rules(self, job: Job, _: dict[str, Any]) -> str:
+        group = f"condense-{time.time_ns()}"
+        rules = [x for x in self.condense_rules() if x["id"] in self._service.loggers]
+        job.total = len(rules)
+        before = after = 0
+        for rule in rules:
+            days, seconds, start = rule["days"], rule["seconds"], rule["done"]
+            slot = seconds * SECOND
+            end = (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS // slot * slot
+            if end - start >= (WEEK_NS if days >= 30 else DAY_NS):
+                old, new, entry = await self._condense(
+                    rule["id"], start, end, seconds, group
+                )
+                before, after = before + old, after + new
+                job.entry = entry.id if entry else job.entry
+                record = self._service.settings.entity(rule["id"])
+                if "condense" in record:
+                    record["condense"]["done"] = end
+                self._service.settings.save()
+            job.done += 1
+        if not before:
+            return "Es gab noch nichts zu verdichten."
+        return _shrunk(before, after)
+
+    async def loop(self) -> None:
+        """Condense by rule, once per night."""
+        while True:
+            await asyncio.sleep(300)
+            now = time.localtime()
+            today = time.strftime("%Y-%m-%d", now)
+            if (
+                now.tm_hour in RULE_HOURS
+                and today != self._rules_day
+                and not self.running
+                and self._service.writer.connected
+                and self.condense_rules()
+            ):
+                self._rules_day = today
+                await self.start({"kind": "rules"})
+
+    # --- outliers ---------------------------------------------------------
+
+    async def _preview_outliers(self, data: dict[str, Any]) -> dict[str, Any]:
+        entity_id = str(data["entity"])
+        self._service.require_known(entity_id)
+        if not self._is_number(entity_id):
+            raise NotPossible("Ausreißer gibt es nur bei Messwerten und Zählern.")
+        name = self._service.settings.measurement(entity_id)
+        start, end = _integer(data, "from") * 1_000_000, time.time_ns()
+        low, high = _decimal(data, "low", None), _decimal(data, "high", None)
+        jump = _decimal(data, "jump", None)
+        if jump is not None and jump <= 0:
+            raise InvalidSettings("Der Sprung muss größer als 0 sein.")
+        extent = await self._influx.extent(name, [FIELD_VALUE])
+        if extent is None:
+            raise NotPossible("Diese Messreihe hat noch keine Zahlen.")
+        start = max(start, extent[0])
+        summary = await self._influx.summary(name, [FIELD_VALUE], start, end)
+        result = {
+            "from": start // 1_000_000,
+            "to": end // 1_000_000,
+            "min": summary["min"],
+            "max": summary["max"],
+            "total": summary["count"],
+            "charts": self._charts([{"name": "Wert", "points": summary["chart"]}]),
+            "points": [],
+            "more": False,
+        }
+        found: list[Point] = []
+        if low is not None or high is not None:
+            key = ident(FIELD_VALUE)
+            limits = [f"{key} < {low!r}"] if low is not None else []
+            limits += [f"{key} > {high!r}"] if high is not None else []
+            found = await self._influx.points(
+                name,
+                start,
+                end,
+                OUTLIER_LIMIT + 1,
+                condition=f" AND ({' OR '.join(limits)})",
+            )
+        if jump is not None and len(found) <= OUTLIER_LIMIT:
+            known = {(p.ts, tuple(sorted(p.tags.items()))) for p in found}
+            async for point in self._spikes(name, start, end, jump):
+                if (point.ts, tuple(sorted(point.tags.items()))) not in known:
+                    found.append(point)
+                if len(found) > OUTLIER_LIMIT:
+                    break
+        found.sort(key=lambda point: point.ts)
+        result["more"] = len(found) > OUTLIER_LIMIT
+        for point in found[:OUTLIER_LIMIT]:
+            before = None
+            if len(found) <= 100:
+                before = await self._influx.number_before(name, point.ts)
+            result["points"].append(
+                {
+                    "time": str(point.ts),
+                    "tags": point.tags,
+                    "value": point.fields.get(FIELD_VALUE),
+                    "before": before,
+                }
+            )
+        return result
+
+    async def _spikes(
+        self, name: str, start: int, end: int, jump: float
+    ) -> AsyncIterator[Point]:
+        """Values that jump away and come back shortly after."""
+        base: float | None = None
+        away: list[Point] = []
+        async for points in self._influx.iter_points(name, start, end):
+            for point in points:
+                number = plain_number(point.fields.get(FIELD_VALUE))
+                if number is None:
+                    continue
+                if base is None or abs(number - base) <= jump:
+                    for found in away:
+                        yield found
+                    away.clear()
+                    base = number
+                    continue
+                away.append(point)
+                if point.ts - away[0].ts > SPIKE_NS:
+                    # It stays, so it is the new normal
+                    away.clear()
+                    base = number
+
+    async def _run_outliers(self, job: Job, data: dict[str, Any]) -> str:
+        entity_id = str(data["entity"])
+        targets = [(int(p["time"]), dict(p["tags"])) for p in data["points"]]
+        if not targets:
+            raise NotPossible("Es sind keine Werte ausgewählt.")
+        job.total = len(targets)
+        entry = await self._service.remove_points(entity_id, targets, "")
+        job.entry, job.done = entry.id, entry.count
+        return f"{_amount(entry.count)} entfernt."
+
+    # --- change -----------------------------------------------------------
+
+    def _plan_change(self, data: dict[str, Any]) -> tuple[str, int, int, str, str]:
+        entity_id = str(data["entity"])
+        self._service.require_known(entity_id)
+        start = _integer(data, "from") * 1_000_000
+        end = _integer(data, "to") * 1_000_000 + 999_999
+        action = data.get("action")
+        if action not in ("delete", "set", "scale") or end < start:
+            raise InvalidSettings("Unbekannte Auswahl.")
+        name = self._service.settings.measurement(entity_id)
+        return name, start, end, action, str(data.get("field") or "")
+
+    def _changer(
+        self, data: dict[str, Any], action: str, field: str
+    ) -> Callable[[Point], Point | None]:
+        """New version of a point, None if it is not concerned."""
+        factor = _decimal(data, "factor", 1.0)
+        offset = _decimal(data, "offset", 0.0)
+        text = str(data.get("value") or "")
+        key = field or FIELD_VALUE
+
+        def change(point: Point) -> Point | None:
+            if action == "set":
+                fields = self._service.corrected(str(data["entity"]), point, field, text)
+                if fields is None:
+                    return None
+            else:
+                number = plain_number(point.fields.get(key))
+                if number is None or (not field and FIELD_STATE in point.fields):
+                    return None
+                fields = {key: float(f"{number * factor + offset:.12g}")}
+                if not field:
+                    for extreme in (FIELD_MIN, FIELD_MAX):
+                        if (known := plain_number(point.fields.get(extreme))) is not None:
+                            fields[extreme] = float(f"{known * factor + offset:.12g}")
+                    if factor < 0 and FIELD_MIN in fields and FIELD_MAX in fields:
+                        fields[FIELD_MIN], fields[FIELD_MAX] = (
+                            fields[FIELD_MAX],
+                            fields[FIELD_MIN],
+                        )
+            for name in point.int_fields & fields.keys():
+                fields[name] = round(fields[name])
+            return replace(point, fields=fields | {FIELD_CORRECTED: True})
+
+        return change
+
+    async def _preview_change(self, data: dict[str, Any]) -> dict[str, Any]:
+        name, start, end, action, field = self._plan_change(data)
+        types = await self._influx.fields(name)
+        names = self._service.field_names(field, types)
+        known = [x for x in names if x in types]
+        count = await self._influx.count(name, known, start, end) if known else 0
+        span = max(end - start, 60 * SECOND)
+        begin, until = start - span, min(end + span, time.time_ns())
+        until = max(until, end)
+        stored = await self._influx.summary(name, known, begin, until)
+        charts = [{"name": "jetzt", "points": stored["chart"]}]
+        if action != "delete" and count:
+            change = self._changer(data, action, field)
+            sample = await self._influx.points(name, start, end, 2000)
+            changed = [x for x in map(change, sample) if x]
+            charts.append(
+                {
+                    "name": "danach",
+                    "points": [
+                        (p.ts, p.fields.get(field or FIELD_VALUE)) for p in changed
+                    ],
+                }
+            )
+        return {
+            "count": count,
+            "from": begin // 1_000_000,
+            "to": until // 1_000_000,
+            "charts": self._charts(charts),
+        }
+
+    async def _run_change(self, job: Job, data: dict[str, Any]) -> str:
+        name, start, end, action, field = self._plan_change(data)
+        if action == "delete":
+            entry = await self._service.remove_range(
+                str(data["entity"]), start, end, field
+            )
+            job.entry = entry.id
+            return f"{_amount(entry.count)} gelöscht."
+        change = self._changer(data, action, field)
+        copy = self._service.journal.begin(name, "change")
+        job.entry = copy.entry.id
+        error: BaseException | None = None
+        count = 0
+        try:
+            async for points in self._influx.iter_points(name, start, end):
+                self._check()
+                changed = [x for x in map(change, points) if x]
+                if not changed:
+                    continue
+                self._space()
+                await asyncio.to_thread(copy.add, points)
+                copy.secure(points[0].ts, points[-1].ts)
+                await self._write(changed)
+                count += len(changed)
+                job.done += len(changed)
+            copy.entry.count = count
+        except BaseException as err:
+            error = err
+            raise
+        finally:
+            if copy.entry.ranges:
+                await self._finish(copy, error)
+            else:
+                copy.abort()
+        if not count:
+            raise NotPossible("In diesem Zeitraum gibt es keine passenden Werte.")
+        return f"{_amount(count)} geändert."
+
+    # --- delete measurements ----------------------------------------------
+
+    async def measurements(self) -> list[dict[str, Any]]:
+        """Everything in the database, with the entity that writes there."""
+        writers = {x.measurement: key for key, x in self._service.loggers.items()}
+        newest = await self._influx.newest()
+        return sorted(
+            (
+                {"name": name, "last": str(ts), "entity": writers.get(name)}
+                for name, ts in newest.items()
+            ),
+            key=lambda x: (x["entity"] is not None, x["name"]),
+        )
+
+    async def _plan_drop(self, data: dict[str, Any]) -> list[tuple[str, int]]:
+        names = list(dict.fromkeys(str(x) for x in data["names"]))
+        if not names:
+            raise NotPossible("Es ist keine Messreihe ausgewählt.")
+        plan = []
+        for name in names:
+            types = await self._influx.fields(name)
+            keys = [x for x in MAIN if x in types] or list(types)
+            plan.append((name, await self._influx.count(name, keys, 0, 2**62)))
+        return plan
+
+    async def _preview_drop(self, data: dict[str, Any]) -> dict[str, Any]:
+        plan = await self._plan_drop(data)
+        count = sum(number for _, number in plan)
+        free = shutil.disk_usage(self._data).free
+        return {
+            "count": count,
+            "names": [{"name": name, "count": number} for name, number in plan],
+            "space": count * BYTES_PER_POINT < free - SPACE_LEFT,
+        }
+
+    async def _run_drop(self, job: Job, data: dict[str, Any]) -> str:
+        backup = bool(data.get("backup", True))
+        plan = await self._plan_drop(data)
+        job.total = sum(number for _, number in plan)
+        if backup:
+            self._space(job.total * BYTES_PER_POINT)
+        writers = {x.measurement: key for key, x in self._service.loggers.items()}
+        stopped = [writers[name] for name, _ in plan if name in writers]
+        if data.get("stop"):
+            for entity_id in stopped:
+                await self._service.set_enabled(entity_id, False)
+            if stopped:
+                # The last values have to be in the database first
+                await asyncio.sleep(2.5)
+        group = f"drop-{time.time_ns()}"
+        for name, number in plan:
+            self._check()
+            on = name in writers and not data.get("stop")
+            if not backup:
+                await self._try(self._influx.drop, name)
+                job.done += number
+                continue
+            copy = self._service.journal.begin(name, "drop", group=group)
+            job.entry = copy.entry.id
+            error: BaseException | None = None
+            try:
+                async for points in self._influx.iter_points(name, 0, 2**62):
+                    self._check()
+                    await asyncio.to_thread(copy.add, points)
+                    job.done += len(points)
+                entry = copy.entry
+                if entry.count:
+                    copy.secure(entry.start, entry.end)
+                    if on:
+                        await self._try(
+                            self._influx.delete_range, name, entry.start, entry.end
+                        )
+                    else:
+                        await self._try(self._influx.drop, name)
+            except BaseException as err:
+                error = err
+                raise
+            finally:
+                if copy.entry.ranges:
+                    await self._finish(copy, error)
+                else:
+                    copy.abort()
+        many = f"{len(plan)} Messreihen" if len(plan) > 1 else plan[0][0]
+        return f"{many} mit {_amount_of(job.total)} gelöscht."

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable
+import contextlib
 from dataclasses import dataclass
 import logging
 import re
@@ -16,6 +17,8 @@ from .lineproto import Point
 _LOGGER = logging.getLogger(__name__)
 
 TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5)
+# Counting and deleting in a large database can take a while
+PATIENT = aiohttp.ClientTimeout(total=600, connect=5)
 CHUNK = 10_000
 DAY_NS = 86_400 * 1_000_000_000
 # Slots of a chart, larger ranges are reduced to the extremes of each slot
@@ -75,7 +78,12 @@ class InfluxV1:
         self.version = ""
 
     async def _request(
-        self, method: str, path: str, params: dict[str, str], data: bytes | None = None
+        self,
+        method: str,
+        path: str,
+        params: dict[str, str],
+        data: bytes | None = None,
+        timeout: aiohttp.ClientTimeout = TIMEOUT,
     ) -> tuple[int, Any]:
         connection = self.connection
         headers = {}
@@ -86,7 +94,7 @@ class InfluxV1:
         url = connection.url.rstrip("/") + path
         try:
             async with self._session.request(
-                method, url, params=params, data=data, headers=headers, timeout=TIMEOUT
+                method, url, params=params, data=data, headers=headers, timeout=timeout
             ) as response:
                 self.version = response.headers.get("X-Influxdb-Version", self.version)
                 if response.status == 204:
@@ -124,12 +132,15 @@ class InfluxV1:
             raise InfluxUnreachable(message)
         raise InfluxError(message)
 
-    async def query(self, statement: str, write: bool = False) -> list[dict[str, Any]]:
+    async def query(
+        self, statement: str, write: bool = False, patient: bool = False
+    ) -> list[dict[str, Any]]:
         """Run InfluxQL, one result per statement."""
         status, body = await self._request(
             "POST" if write else "GET",
             "/query",
             {"db": self.connection.database, "epoch": "ns", "q": statement},
+            timeout=PATIENT if patient or write else TIMEOUT,
         )
         if status != 200 or not isinstance(body, dict):
             message = self._message(status, body)
@@ -144,22 +155,41 @@ class InfluxV1:
 
     async def check(self) -> bool:
         """Test access. False: database missing, or the user has no rights for it."""
-        results = await self.query("SHOW DATABASES")
-        names = [
+        return self.connection.database in await self.databases()
+
+    @staticmethod
+    def _names(results: list[dict[str, Any]]) -> list[str]:
+        return [
             row[0]
             for series in results[0].get("series", [])
             for row in series.get("values", [])
         ]
-        return self.connection.database in names
+
+    async def databases(self) -> list[str]:
+        """Databases this user may see."""
+        return self._names(await self.query("SHOW DATABASES"))
+
+    async def measurements(self) -> list[str]:
+        """All measurements of the database."""
+        return self._names(await self.query("SHOW MEASUREMENTS"))
+
+    async def newest(self) -> dict[str, int]:
+        """Time of the newest point of every measurement."""
+        results = await self.query(
+            "SELECT * FROM /.*/ ORDER BY time DESC LIMIT 1", patient=True
+        )
+        return {x["name"]: x["values"][0][0] for x in results[0].get("series", [])}
 
     async def create_database(self) -> None:
         """Create the configured database."""
         await self.query(f"CREATE DATABASE {ident(self.connection.database)}", write=True)
 
-    async def last_times(self, measurements: Iterable[str], since: int) -> dict[str, int]:
-        """Time of the newest point of each measurement."""
+    async def last_points(
+        self, measurements: Iterable[str], since: int
+    ) -> dict[str, tuple[int, Any]]:
+        """Time and number of the newest point of each measurement."""
         names = sorted(set(measurements))
-        result: dict[str, int] = {}
+        result: dict[str, tuple[int, Any]] = {}
         for i in range(0, len(names), 50):
             source = ",".join(ident(name) for name in names[i : i + 50])
             for answer in await self.query(
@@ -167,7 +197,7 @@ class InfluxV1:
                 " ORDER BY time DESC LIMIT 1"
             ):
                 for series in answer.get("series", []):
-                    result[series["name"]] = series["values"][0][0]
+                    result[series["name"]] = tuple(series["values"][0][:2])
         return result
 
     async def neighbour(self, measurement: str, ts: int, before: bool) -> int | None:
@@ -179,6 +209,15 @@ class InfluxV1:
         )
         series = results[0].get("series")
         return series[0]["values"][0][0] if series else None
+
+    async def number_before(self, measurement: str, ts: int) -> float | None:
+        """The number right before a moment."""
+        results = await self.query(
+            f"SELECT {ident('value')} FROM {ident(measurement)} WHERE time < {int(ts)}"
+            " ORDER BY time DESC LIMIT 1"
+        )
+        series = results[0].get("series")
+        return series[0]["values"][0][1] if series else None
 
     async def _field_types(self, measurement: str) -> dict[str, str]:
         types: dict[str, str] = {}
@@ -361,10 +400,84 @@ class InfluxV1:
     async def count_field(self, measurement: str, name: str, condition: str) -> int:
         """Number of values under a condition."""
         results = await self.query(
-            f"SELECT count({ident(name)}) FROM {ident(measurement)} WHERE {condition}"
+            f"SELECT count({ident(name)}) FROM {ident(measurement)} WHERE {condition}",
+            patient=True,
         )
         series = results[0].get("series")
         return series[0]["values"][0][1] if series else 0
+
+    async def count(
+        self, measurement: str, names: list[str], start: int, end: int
+    ) -> int:
+        """Points with one of the fields, texts with a number count once."""
+        counts = [
+            await self.count_field(measurement, name, self._range(start, end))
+            for name in names
+        ]
+        return max(counts, default=0)
+
+    async def slots(
+        self, measurement: str, name: str, start: int, end: int, seconds: int
+    ) -> list[tuple[int, int]]:
+        """Time slots that contain values, with their number."""
+        results = await self.query(
+            f"SELECT count({ident(name)}) FROM {ident(measurement)}"
+            f" WHERE {self._range(start, end)} GROUP BY time({int(seconds)}s) fill(none)",
+            patient=True,
+        )
+        return [
+            (row[0], row[1])
+            for series in results[0].get("series", [])
+            for row in series["values"]
+            if row[1]
+        ]
+
+    async def slot_count(
+        self, measurement: str, name: str, start: int, end: int, seconds: int
+    ) -> int:
+        """How many time slots contain values, counted by the database."""
+        results = await self.query(
+            f"SELECT count(n) FROM (SELECT count({ident(name)}) AS n"
+            f" FROM {ident(measurement)} WHERE {self._range(start, end)}"
+            f" GROUP BY time({int(seconds)}s) fill(none))",
+            patient=True,
+        )
+        series = results[0].get("series")
+        return series[0]["values"][0][1] if series else 0
+
+    async def means(
+        self, measurement: str, name: str, start: int, end: int, seconds: int
+    ) -> dict[int, float]:
+        """Mean of a number per time slot."""
+        results = await self.query(
+            f"SELECT mean({ident(name)}) FROM {ident(measurement)}"
+            f" WHERE {self._range(start, end)} GROUP BY time({int(seconds)}s) fill(none)",
+            patient=True,
+        )
+        return {
+            row[0]: float(row[1])
+            for series in results[0].get("series", [])
+            for row in series["values"]
+        }
+
+    async def recent(
+        self, measurements: list[str], since: int, seconds: int
+    ) -> dict[str, list[tuple[int, float]]]:
+        """Last number per time slot of many measurements at once."""
+        result: dict[str, list[tuple[int, float]]] = {}
+        for i in range(0, len(measurements), 50):
+            source = ",".join(ident(name) for name in measurements[i : i + 50])
+            answer = await self.query(
+                f"SELECT last({ident('value')}) FROM {source} WHERE time >= {int(since)}"
+                f" GROUP BY time({int(seconds)}s) fill(none)"
+            )
+            for series in answer[0].get("series", []):
+                result[series["name"]] = [
+                    (row[0], float(row[1]))
+                    for row in series["values"]
+                    if isinstance(row[1], (int, float))
+                ]
+        return result
 
     async def facts(self) -> dict[str, Any]:
         """What the database tells about itself."""
@@ -395,7 +508,23 @@ class InfluxV1:
             if times:
                 ends.append(min(times) if order == "ASC" else max(times))
         result["first"], result["last"] = ends if len(ends) == 2 else (None, None)
+        with contextlib.suppress(InfluxUnreachable):
+            if (size := await self.disk_size()) is not None:
+                return result | {"size": size}
         return result | await self._size(name)
+
+    async def disk_size(self) -> int | None:
+        """Size of the database from the statistics page, needs no special rights."""
+        status, body = await self._request("GET", "/debug/vars", {})
+        if status != 200 or not isinstance(body, dict):
+            return None
+        sizes = [
+            entry["values"].get("diskBytes", 0)
+            for key, entry in body.items()
+            if key.startswith("shard:")
+            and entry.get("tags", {}).get("database") == self.connection.database
+        ]
+        return int(sum(sizes)) if sizes else None
 
     async def _size(self, database: str) -> dict[str, Any]:
         """Size on disk. Only for users who may read the internal database."""
@@ -502,6 +631,17 @@ class InfluxV1:
             f"DELETE FROM {ident(measurement)} WHERE {self._range(start, end)}",
             write=True,
         )
+
+    async def delete_tagged(self, measurement: str, source: str) -> None:
+        """Delete all points that were added by one job."""
+        await self.query(
+            f"DELETE FROM {ident(measurement)} WHERE {ident('source')} = {text(source)}",
+            write=True,
+        )
+
+    async def drop(self, measurement: str) -> None:
+        """Delete a measurement as a whole, it also disappears from all lists."""
+        await self.query(f"DELETE FROM {ident(measurement)}", write=True)
 
 
 _CONFLICT = re.compile(r'input field "(.+?)" on measurement "(.+?)" is type (\w+)')

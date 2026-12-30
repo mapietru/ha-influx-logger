@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
 import gzip
 import json
 import logging
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -15,6 +17,11 @@ from .lineproto import Point
 _LOGGER = logging.getLogger(__name__)
 
 KEEP_DAYS = 30
+BATCH = 5000
+# Whole ranges are replaced, undoing means: put the saved range back
+RANGE_ACTIONS = ("condense", "import", "change", "drop")
+RUNNING = "running"
+INTERRUPTED = "interrupted"
 
 
 @dataclass(slots=True)
@@ -23,11 +30,25 @@ class Entry:
 
     id: str
     measurement: str
-    action: str  # "delete", "correct" or "numbers"
+    action: str  # "delete", "correct", "numbers" or one of RANGE_ACTIONS
     at: float
     count: int
     start: int
     end: int
+    # Ranges that were emptied before new points were written
+    ranges: list[list[int]] = field(default_factory=list)
+    # Value of the tag "source" of all added points
+    tag: str = ""
+    # Several measurements of the same job
+    group: str = ""
+    # Short text for the log
+    note: str = ""
+    state: str = ""
+
+    @property
+    def whole(self) -> bool:
+        """Undone by restoring whole ranges."""
+        return self.action in RANGE_ACTIONS
 
 
 def _dump(point: Point) -> str:
@@ -40,13 +61,29 @@ def _dump(point: Point) -> str:
 class JournalWriter:
     """Collects the points of one intervention before the database is changed."""
 
-    def __init__(self, journal: Journal, measurement: str, action: str) -> None:
+    def __init__(
+        self, journal: Journal, measurement: str, action: str, **more: Any
+    ) -> None:
         self._journal = journal
         self._entry = Entry(
-            f"{time.time_ns()}", measurement, action, time.time(), 0, 0, 0
+            f"{time.time_ns()}", measurement, action, time.time(), 0, 0, 0, **more
         )
         self._path = journal.folder / f"{self._entry.id}.points.gz"
         self._file = gzip.open(self._path, "wt", encoding="utf-8", compresslevel=3)  # noqa: SIM115
+
+    @property
+    def entry(self) -> Entry:
+        """What the log will show."""
+        return self._entry
+
+    def span(self, start: int, end: int) -> None:
+        """Range of added points, they are not part of the copy."""
+        self._entry.start, self._entry.end = start, end
+
+    def register(self) -> None:
+        """From now on the entry survives a crash."""
+        self._entry.state = RUNNING
+        self._journal.register(self._entry)
 
     def add(self, points: list[Point]) -> None:
         """Save points."""
@@ -57,6 +94,18 @@ class JournalWriter:
             entry.end = max(entry.end, point.ts)
         entry.count += len(points)
 
+    def secure(self, start: int, end: int) -> Entry:
+        """Save what was added so far. Afterwards this range may be emptied.
+
+        The copy stays open for further ranges, the entry survives a crash.
+        """
+        self._file.flush()
+        with open(self._path, "rb") as file:
+            os.fsync(file.fileno())
+        self._entry.ranges.append([start, end])
+        self.register()
+        return self._entry
+
     def commit(self, count: int | None = None) -> Entry:
         """Finish the copy. Only now may the database be changed.
 
@@ -65,6 +114,7 @@ class JournalWriter:
         self._file.close()
         if count is not None:
             self._entry.count = count
+        self._entry.state = ""
         self._journal.register(self._entry)
         return self._entry
 
@@ -88,6 +138,8 @@ class Journal:
                 _LOGGER.error("Undo file %s is damaged: %s", path.name, err)
                 continue
             self._entries[entry.id] = entry
+            if entry.state == RUNNING:
+                entry.state = INTERRUPTED
         for path in folder.glob("*.points.gz"):
             if path.name.split(".")[0] not in self._entries:
                 path.unlink(missing_ok=True)
@@ -99,15 +151,20 @@ class Journal:
         for entry in [e for e in self._entries.values() if e.at < limit]:
             self.remove(entry.id)
 
-    def begin(self, measurement: str, action: str) -> JournalWriter:
+    def begin(self, measurement: str, action: str, **more: Any) -> JournalWriter:
         """Start a new intervention."""
-        return JournalWriter(self, measurement, action)
+        return JournalWriter(self, measurement, action, **more)
 
     def register(self, entry: Entry) -> None:
         """Remember a finished copy."""
         path = self.folder / f"{entry.id}.json"
         path.write_text(json.dumps(asdict(entry), ensure_ascii=False), "utf-8")
         self._entries[entry.id] = entry
+
+    def mark_interrupted(self, entry: Entry) -> None:
+        """The job did not come to its end."""
+        entry.state = INTERRUPTED
+        self.register(entry)
 
     def get(self, entry_id: str) -> Entry | None:
         """Look up an intervention."""
@@ -116,24 +173,79 @@ class Journal:
     def list(self, measurement: str) -> list[dict[str, Any]]:
         """Interventions of a measurement, newest first."""
         found = [e for e in self._entries.values() if e.measurement == measurement]
-        found.sort(key=lambda entry: entry.at, reverse=True)
-        return [asdict(e) | {"start": str(e.start), "end": str(e.end)} for e in found]
+        return self._shown(found)
+
+    @staticmethod
+    def _shown(entries: list[Entry]) -> list[dict[str, Any]]:
+        entries.sort(key=lambda entry: (entry.at, entry.id), reverse=True)
+        return [
+            asdict(e)
+            | {"start": str(e.start), "end": str(e.end), "ranges": len(e.ranges)}
+            for e in entries
+        ]
+
+    def everything(self) -> list[dict[str, Any]]:
+        """All interventions, newest first."""
+        return self._shown(list(self._entries.values()))
+
+    def related(self, entry_id: str) -> list[Entry]:
+        """An entry and all others of the same job, newest first."""
+        if (entry := self.get(entry_id)) is None:
+            return []
+        if not entry.group:
+            return [entry]
+        found = [e for e in self._entries.values() if e.group == entry.group]
+        return sorted(found, key=lambda e: e.id, reverse=True)
+
+    def blocked_by(self, entry: Entry) -> Entry | None:
+        """A later intervention in the same range that has to be undone first."""
+        for other in self._entries.values():
+            if (
+                other.measurement == entry.measurement
+                and other.id > entry.id
+                and (other.whole or entry.whole)
+                and other.start <= entry.end
+                and other.end >= entry.start
+            ):
+                return other
+        return None
 
     def points(self, entry: Entry) -> list[Point]:
         """Saved points."""
-        with gzip.open(
-            self.folder / f"{entry.id}.points.gz", "rt", encoding="utf-8"
-        ) as file:
-            return [
-                Point(entry.measurement, tags, values, ts, frozenset(integers))
-                for tags, values, ts, integers in map(json.loads, file)
-            ]
+        return [point for batch in self.batches(entry) for point in batch]
+
+    def batches(self, entry: Entry) -> Iterator[list[Point]]:
+        """Saved points in portions, a copy can be larger than the memory."""
+        batch: list[Point] = []
+        try:
+            with gzip.open(
+                self.folder / f"{entry.id}.points.gz", "rt", encoding="utf-8"
+            ) as file:
+                for line in file:
+                    tags, values, ts, integers = json.loads(line)
+                    batch.append(
+                        Point(entry.measurement, tags, values, ts, frozenset(integers))
+                    )
+                    if len(batch) >= BATCH:
+                        yield batch
+                        batch = []
+        except (EOFError, ValueError):
+            # Cut off by a crash. Everything before that is complete, and nothing
+            # was deleted that had not been saved to the disk before.
+            if entry.state != INTERRUPTED:
+                raise
+        if batch:
+            yield batch
 
     def touched(self, measurement: str, start: int) -> set[int]:
         """Times the user has edited, they must not be filled in again."""
         times: set[int] = set()
         for entry in self._entries.values():
-            if entry.measurement == measurement and entry.end >= start:
+            if (
+                entry.measurement == measurement
+                and entry.end >= start
+                and (not entry.whole or entry.action == "change")
+            ):
                 times.update(point.ts for point in self.points(entry))
         return times
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Awaitable, Callable
 import json
 import logging
@@ -247,9 +248,95 @@ async def _test(request: web.Request) -> web.Response:
     )
 
 
+@routes.get("/api/activity")
+async def _activity(request: web.Request) -> web.Response:
+    return _json(request.app[SERVICE].activity())
+
+
+@routes.get("/api/sparks")
+async def _sparks(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].sparks())
+
+
+@routes.get("/api/held")
+async def _held(request: web.Request) -> web.Response:
+    return _json(request.app[SERVICE].held.items)
+
+
+@routes.post("/api/held")
+async def _decide(request: web.Request) -> web.Response:
+    data = await request.json()
+    ids = [str(x) for x in data["ids"]]
+    return _json(await request.app[SERVICE].decide(ids, bool(data["write"])))
+
+
+@routes.get("/api/journal")
+async def _journal(request: web.Request) -> web.Response:
+    return _json(request.app[SERVICE].journal.everything())
+
+
+@routes.get("/api/measurements")
+async def _measurements(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].care.measurements())
+
+
+@routes.get("/api/statistics")
+async def _statistics(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].care.statistics())
+
+
+@routes.post("/api/explore")
+async def _explore(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].care.explore(await request.json()))
+
+
+@routes.post("/api/upload")
+async def _receive(request: web.Request) -> web.Response:
+    data = await request.json()
+    content = base64.b64decode(data["data"], validate=True)
+    return _json(
+        request.app[SERVICE].care.receive(str(data["id"]), content, bool(data["first"]))
+    )
+
+
+@routes.get("/api/job")
+async def _job(request: web.Request) -> web.Response:
+    return _json({"job": request.app[SERVICE].care.status()})
+
+
+@routes.post("/api/job")
+async def _start_job(request: web.Request) -> web.Response:
+    return _json({"job": await request.app[SERVICE].care.start(await request.json())})
+
+
+@routes.post("/api/job/preview")
+async def _preview(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].care.preview(await request.json()))
+
+
+@routes.post("/api/job/cancel")
+async def _cancel(request: web.Request) -> web.Response:
+    request.app[SERVICE].care.cancel()
+    return _json()
+
+
+@routes.get("/api/condense")
+async def _condense_rules(request: web.Request) -> web.Response:
+    return _json(request.app[SERVICE].care.condense_rules())
+
+
+@routes.post("/api/condense/stop")
+async def _condense_stop(request: web.Request) -> web.Response:
+    data = await request.json()
+    request.app[SERVICE].care.remove_rule(data.get("id"))
+    return _json()
+
+
 def create_app(service: Service, allowed_remote: str | None) -> web.Application:
     """Build the web application."""
-    app = web.Application(middlewares=[_guard(allowed_remote)])
+    app = web.Application(
+        middlewares=[_guard(allowed_remote)], client_max_size=4 * 1024 * 1024
+    )
     app[SERVICE] = service
     app.add_routes(routes)
     app.router.add_static("/static", STATIC)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import AsyncIterator
 import contextlib
 from copy import deepcopy
 from dataclasses import replace
@@ -20,10 +21,14 @@ import aiohttp
 
 from . import __version__
 from .buffer import Buffer
+from .care import Care
+from .errors import NotPossible
+from .guard import is_counter
 from .ha import HomeAssistant, HomeAssistantError, to_ns
+from .held import Held
 from .influx_v1 import Connection, InfluxError, InfluxV1, ident
 from .influx_v1 import text as quoted
-from .journal import Journal
+from .journal import INTERRUPTED, Entry, Journal
 from .lineproto import Point, single_line, to_line
 from .rules import (
     FIELD_BOOL,
@@ -42,16 +47,27 @@ from .rules import (
     EntityLogger,
     Sample,
     StateNumbers,
+    build_tags,
     entity_kind,
     pair_number,
 )
 from .settings import InvalidSettings, Settings, clean_numbers, clean_rules
+from .stats import Stats
 from .writer import Writer
 
 _LOGGER = logging.getLogger(__name__)
 
 STATUS_SENSOR = "sensor.influx_logger_last_write"
+PROBLEM_SENSOR = "binary_sensor.influx_logger_problem"
 STATUS_INTERVAL = 300
+# A short restart of the database is no problem
+DOWN_SECONDS = 60
+# Entities that are unavailable for longer are mentioned on the status page
+UNAVAILABLE_HOURS = 24
+WATCH_SECONDS = 60
+SPARK_SECONDS = 300
+SPARK_SLOT = 1800
+SIZE_SECONDS = 3600
 # HA keeps 10 days of history by default
 GAP_LIMIT_NS = 10 * 86_400 * SECOND
 # Times from the history can differ from the original by one microsecond
@@ -95,11 +111,16 @@ COMMON_ATTRIBUTES = {
     "swing_modes", "target_temp_step", "temperature_unit", "title",
     "unit_of_measurement", "video_url",
 }  # fmt: skip
+# Technical ones that only some domains or integrations have
+DOMAIN_ATTRIBUTES = {
+    "update": {
+        "in_progress", "installed_version", "latest_version", "skipped_version",
+        "update_percentage",
+    },
+}  # fmt: skip
+# KNX: address of the last sender and number of telegrams
+PLATFORM_ATTRIBUTES = {"knx": {"source", "counter"}}
 _ENTITY_IDS = re.compile(r"\b[a-z0-9_]+\.[a-z0-9_]+\b")
-
-
-class NotPossible(Exception):
-    """The request can't be fulfilled, the text is shown to the user."""
 
 
 class Service:
@@ -143,10 +164,19 @@ class Service:
         self.loggers: dict[str, EntityLogger] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
         self._registry_task: asyncio.Task[None] | None = None
-        self._edit_lock = asyncio.Lock()
+        # Interventions in the database, one after the other
+        self.edit_lock = asyncio.Lock()
+        self.care = Care(self, data)
+        self.held = Held(data / "held.json")
+        self.stats = Stats(data / "stats.json")
+        self._sparks: tuple[float, dict[str, Any]] = (0.0, {})
+        self._size_at = 0.0
+        # Entities that sent nothing for longer than allowed: {id: seconds}
+        self._silent: dict[str, float] = {}
+        self._problem_sent = (0.0, "")
         self._label_lock = asyncio.Lock()
         # Newest point per measurement at start, None until the database answers
-        self._anchors: dict[str, int] | None = None
+        self._anchors: dict[str, tuple[int, Any]] | None = None
         self._anchors_ready = asyncio.Event()
         self._started = False
         self._app_start_gap = True
@@ -172,8 +202,10 @@ class Service:
             self._tick_loop,
             self._report_loop,
             self._status_loop,
+            self._watch_loop,
+            self.care.loop,
         ):
-            self._spawn(self._guard(job))
+            self.spawn(self._guard(job))
 
     async def stop(self) -> None:
         """Save everything, called when HA stops the app."""
@@ -204,8 +236,10 @@ class Service:
         for day in sorted(self._counts)[:-COUNT_DAYS]:
             del self._counts[day]
         self._count_file.write_text(json.dumps(self._counts), "utf-8")
+        self.stats.save()
 
-    def _spawn(self, coroutine: Any) -> asyncio.Task[Any]:
+    def spawn(self, coroutine: Any) -> asyncio.Task[Any]:
+        """Run in the background until the app stops."""
         task = asyncio.create_task(coroutine)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -230,10 +264,27 @@ class Service:
             self.settings.numbers(entity_id),
         )
 
-    def _record(self, points: list[Point]) -> None:
+    def _record(self, logger: EntityLogger, points: list[Point]) -> None:
+        if logger.guard.dropped:
+            self._hold_back(logger)
         # Without a database there is nothing to wait for
         if points and self.settings.connection.complete:
             self.buffer.add([to_line(point) for point in points])
+            self.stats.count(logger.entity_id, len(points))
+
+    def _hold_back(self, logger: EntityLogger) -> None:
+        """List values that were not written."""
+        found, logger.guard.dropped = logger.guard.dropped, []
+        attributes = self.states.get(logger.entity_id, {}).get("attributes", {})
+        name = str(attributes.get("friendly_name") or logger.entity_id)
+        if self.held.add(
+            logger.entity_id, name, attributes.get("unit_of_measurement"), found
+        ):
+            _LOGGER.info(
+                "%s: implausible value held back: %s",
+                logger.entity_id,
+                ", ".join(x.state for x in found),
+            )
 
     def _sample(self, state: dict[str, Any], with_trigger: bool = False) -> Sample:
         return Sample(
@@ -264,7 +315,7 @@ class Service:
             if self.ha.connected:
                 now = time.time_ns()
                 for logger in self.loggers.values():
-                    self._record(logger.on_tick(now))
+                    self._record(logger, logger.on_tick(now))
 
     async def _report_loop(self) -> None:
         """Fetch unchanged reports for entities with "every received value"."""
@@ -300,7 +351,7 @@ class Service:
                     continue
                 sample = self._sample(state)
                 sample.ts = reported
-                self._record(logger.on_sample(sample))
+                self._record(logger, logger.on_sample(sample))
 
     # --- Home Assistant ---------------------------------------------------
 
@@ -316,14 +367,14 @@ class Service:
                     return
                 self.states[entity_id] = state
                 if logger := self.loggers.get(entity_id):
-                    self._record(logger.on_sample(self._sample(state, True)))
+                    self._record(logger, logger.on_sample(self._sample(state, True)))
             case "automation_triggered" | "script_started":
                 self._triggers[event["context"]["id"]] = data["entity_id"]
                 while len(self._triggers) > 1000:
                     self._triggers.popitem(last=False)
             case kind if kind.endswith("_registry_updated"):
                 if self._registry_task is None or self._registry_task.done():
-                    self._registry_task = self._spawn(self._reload_registry())
+                    self._registry_task = self.spawn(self._reload_registry())
 
     async def _reload_registry(self) -> None:
         # Marking many entities at once causes one event each
@@ -357,7 +408,7 @@ class Service:
             elif first:
                 logger.prime(self._sample(state))
             else:
-                self._record(logger.on_sample(self._sample(state)))
+                self._record(logger, logger.on_sample(self._sample(state)))
         self._started = True
         try:
             await self._load_registry()
@@ -366,7 +417,7 @@ class Service:
         present = {
             key: to_ns(states[key]["last_updated"]) for key in before if key in states
         }
-        self._spawn(self._fill_gap(before, present, time.time_ns(), first))
+        self.spawn(self._fill_gap(before, present, time.time_ns(), first))
 
     def _ha_disconnected(self) -> None:
         for logger in self.loggers.values():
@@ -469,7 +520,7 @@ class Service:
                 logger.configure(self.settings.measurement(new), self.settings.rules(new))
                 self.loggers[new] = logger
                 if state := self.states.get(new):
-                    self._record(logger.on_sample(self._sample(state)))
+                    self._record(logger, logger.on_sample(self._sample(state)))
             changed = True
         return changed
 
@@ -484,7 +535,7 @@ class Service:
         record["since"] = time.time() if recent else 0
         logger = self.loggers[entity_id] = self._new_logger(entity_id)
         if state := self.states.get(entity_id):
-            self._record(logger.start(self._sample(state), time.time_ns()))
+            self._record(logger, logger.start(self._sample(state), time.time_ns()))
 
     # --- gaps -------------------------------------------------------------
 
@@ -505,7 +556,7 @@ class Service:
     async def _load_anchors(self) -> None:
         measurements = [logger.measurement for logger in self.loggers.values()]
         since = time.time_ns() - GAP_LIMIT_NS
-        self._anchors = await self.influx.last_times(measurements, since)
+        self._anchors = await self.influx.last_points(measurements, since)
         self._anchors_ready.set()
 
     async def _fill_gap(
@@ -519,7 +570,7 @@ class Service:
         if first:
             await self._anchors_ready.wait()
             anchors = {
-                key: min(until, self._anchors.get(logger.measurement, 0))
+                key: min(until, self._anchors.get(logger.measurement, (0, None))[0])
                 for key, logger in before.items()
             }
         else:
@@ -529,7 +580,7 @@ class Service:
         if not known:
             if first:
                 for entity_id in before:
-                    self._write_present(entity_id, 0)
+                    self._write_present(entity_id, 0, set())
             return
         await asyncio.sleep(max(0, GAP_DELAY - (time.time_ns() - until) / SECOND))
         seen = self._last_seen(max(known)) if first else max(known)
@@ -547,6 +598,9 @@ class Service:
             if first:
                 # The rules start fresh, the state before the gap is unknown
                 logger.last = logger.current = None
+                # A wrong value right after a restart is compared with the old one
+                stored = self._anchors.get(logger.measurement, (0, None))[1]
+                logger.guard.accept(str(stored))
             points: list[Point] = []
             baseline: Sample | None = None
             for row in history.get(entity_id, []):
@@ -563,12 +617,15 @@ class Service:
                         logger.prime(baseline)
                         baseline = None
                     points += logger.on_sample(sample)
+            present_state = self.states.get(entity_id, {}).get("state")
+            points += logger.settle(present_state)
+            refused = {x.ts for x in logger.guard.dropped}
             points = [p for p in points if p.ts > anchor and p.ts not in edited]
-            self._record(points)
+            self._record(logger, points)
             count += len(points)
             if first:
                 newest = max((p.ts for p in points), default=anchor)
-                self._write_present(entity_id, newest, edited)
+                self._write_present(entity_id, newest, edited | refused)
         if count:
             _LOGGER.info("%s values filled in from the HA history", count)
 
@@ -578,7 +635,7 @@ class Service:
         Only the time between the switching on and the last point before it is
         filled, so nothing that exists is touched.
         """
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         record = self.settings.entities.get(entity_id, {})
         nothing = {"count": 0, "start": None, "end": None}
         if not record.get("on"):
@@ -595,15 +652,20 @@ class Service:
         if not write:
             numbers = StateNumbers(deepcopy(record))
         logger = EntityLogger(entity_id, name, self.settings.rules(entity_id), numbers)
+        present = self.states.get(entity_id, {}).get("state")
+        samples = [Sample(ts, row["s"], row.get("a", {})) for ts, row in rows]
+        found = [point for sample in samples for point in logger.on_sample(sample)]
+        found += logger.settle(present)
         edited = self.journal.touched(name, before)
         points = [
             point
-            for ts, row in rows
-            for point in logger.on_sample(Sample(ts, row["s"], row.get("a", {})))
+            for point in found
             if before + JITTER_NS < point.ts < first - JITTER_NS
             and point.ts not in edited
         ]
         if write:
+            if logger.guard.dropped:
+                self._hold_back(logger)
             for i in range(0, len(points), 5000):
                 await self.writer.send([to_line(p) for p in points[i : i + 5000]])
         if not points:
@@ -664,11 +726,12 @@ class Service:
         reading = logger.last
         if reading.ts > newer_than + JITTER_NS and reading.ts not in (edited or ()):
             self._record(
+                logger,
                 [
                     Point(
                         logger.measurement, reading.tags, dict(reading.fields), reading.ts
                     )
-                ]
+                ],
             )
 
     # --- status -----------------------------------------------------------
@@ -702,6 +765,202 @@ class Service:
             self._save_counts()
             self._status_sent = (time.time(), present)
 
+    async def _watch_loop(self) -> None:
+        """Look for silent entities and tell Home Assistant about problems."""
+        checked = 0.0
+        while True:
+            await asyncio.sleep(5)
+            if self.writer.connected and time.time() - self._size_at > SIZE_SECONDS:
+                self._size_at = time.time()
+                with contextlib.suppress(InfluxError):
+                    if (size := await self.influx.disk_size()) is not None:
+                        self.stats.size(size)
+            if not self.ha.connected:
+                continue
+            try:
+                if time.time() - checked > WATCH_SECONDS:
+                    checked = time.time()
+                    await self._find_silent()
+                await self._send_problem()
+            except HomeAssistantError as err:
+                _LOGGER.warning("Monitoring not possible: %s", err)
+
+    async def _find_silent(self) -> None:
+        limits = {
+            key: x.rules.silent_h * 3600
+            for key, x in self.loggers.items()
+            if x.rules.silent_h and key in self.states
+        }
+        reports = await self.ha.last_reported(list(limits)) if limits else {}
+        now = time.time()
+        self._silent = {
+            key: now - max(times) / SECOND
+            for key, times in reports.items()
+            if now - max(times) / SECOND > limits[key]
+        }
+
+    async def _send_problem(self) -> None:
+        problems = [m["text"] for m in self.messages() if m["problem"]]
+        sent, before = self._problem_sent
+        content = json.dumps(problems, ensure_ascii=False)
+        if content == before and time.time() - sent < STATUS_INTERVAL:
+            return
+        await self.ha.set_state(
+            PROBLEM_SENSOR,
+            "on" if problems else "off",
+            {
+                "friendly_name": "Influx Logger Problem",
+                "device_class": "problem",
+                "messages": problems,
+                "silent_entities": sorted(self._silent),
+                "held_values": len(self.held.items),
+            },
+        )
+        self._problem_sent = (time.time(), content)
+
+    def _name(self, entity_id: str) -> str:
+        attributes = self.states.get(entity_id, {}).get("attributes", {})
+        return str(attributes.get("friendly_name") or entity_id)
+
+    def messages(self) -> list[dict[str, Any]]:
+        """Everything the user should know, problems first."""
+        found: list[dict[str, Any]] = []
+
+        def add(
+            kind: str, text: str, detail: str, problem: bool, target: Any = ""
+        ) -> None:
+            found.append(
+                {
+                    "kind": kind,
+                    "text": text,
+                    "detail": detail,
+                    "problem": problem,
+                    "target": target,
+                }
+            )
+
+        writer = self.writer
+        if not self.settings.connection.complete:
+            add("setup", "Noch keine Datenbank eingetragen", "", False)
+        elif writer.connected is False:
+            down = time.time() - (writer.down_since or time.time())
+            waiting = self.buffer.in_memory + self.buffer.on_disk
+            add(
+                "influx",
+                "InfluxDB ist nicht erreichbar",
+                f"{writer.error}. {waiting} Werte warten.",
+                down > DOWN_SECONDS,
+            )
+        if not self.ha.connected:
+            add("ha", "Home Assistant ist nicht verbunden", self.ha.error, True)
+        if self._label_lost:
+            add(
+                "label",
+                f"Das Label „{self.settings.label}“ fehlt in Home Assistant",
+                "Ohne Label wird nichts aufgezeichnet.",
+                True,
+            )
+        if self.buffer.dropped:
+            add(
+                "dropped",
+                f"{self.buffer.dropped} Werte sind verloren gegangen",
+                "Der Puffer war voll.",
+                True,
+            )
+        for name, (_, text) in writer.rejections.items():
+            target = next(
+                (key for key, x in self.loggers.items() if x.measurement == name), ""
+            )
+            add("refused", f"InfluxDB lehnt Werte ab: {name or '?'}", text, True, target)
+        for entry in self.journal.everything():
+            if entry["state"] == INTERRUPTED and not self.care.running:
+                add(
+                    "interrupted",
+                    f"Ein Auftrag wurde unterbrochen: {entry['measurement']}",
+                    "Rückgängig machen stellt den alten Stand wieder her.",
+                    True,
+                    entry["id"],
+                )
+        for entity_id, seconds in sorted(self._silent.items()):
+            add(
+                "silent",
+                f"{self._name(entity_id)} meldet sich nicht",
+                f"Seit {seconds / 3600:.0f} Stunden kam kein Wert.",
+                True,
+                entity_id,
+            )
+        if self.held.items:
+            count = len(self.held.items)
+            add(
+                "held",
+                "1 Wert zurückgehalten"
+                if count == 1
+                else f"{count} Werte zurückgehalten",
+                "Unmögliche Sprünge, bitte entscheiden.",
+                False,
+            )
+        limit = time.time_ns() - UNAVAILABLE_HOURS * 3600 * SECOND
+        gone = [
+            key
+            for key in self.loggers
+            if self.ha.connected
+            and (
+                key not in self.states
+                or (
+                    self.states[key]["state"] == "unavailable"
+                    and to_ns(self.states[key]["last_changed"]) < limit
+                )
+            )
+        ]
+        for entity_id in sorted(gone)[:10]:
+            add(
+                "unavailable",
+                f"{self._name(entity_id)} ist nicht verfügbar",
+                "Gibt es in Home Assistant nicht mehr."
+                if entity_id not in self.states
+                else "Seit mehr als einem Tag.",
+                False,
+                entity_id,
+            )
+        return found
+
+    async def decide(self, ids: list[str], write: bool) -> dict[str, Any]:
+        """Write values that were held back after all, or forget them."""
+        items = self.held.take(ids)
+        points = []
+        for item in items if write else []:
+            entity_id = item["entity"]
+            state = self.states.get(entity_id, {})
+            logger = self._new_logger(entity_id)
+            fields = logger.preview(
+                Sample(int(item["time"]), item["state"], state.get("attributes", {}))
+            )
+            tags = build_tags(entity_id, logger.measurement, state.get("attributes", {}))
+            if fields:
+                points.append(Point(logger.measurement, tags, fields, int(item["time"])))
+        await self._write_points(points)
+        self.held.remove([item["id"] for item in items])
+        return {"count": len(items)}
+
+    async def sparks(self) -> dict[str, list[Any]]:
+        """Small curves of the last 24 hours for the list."""
+        at, found = self._sparks
+        if time.time() - at > SPARK_SECONDS and self.writer.connected:
+            names = {x.measurement: key for key, x in self.loggers.items()}
+            since = time.time_ns() - 86_400 * SECOND
+            recent = await self.influx.recent(list(names), since, SPARK_SLOT)
+            found = {
+                names[name]: [[ts // 1_000_000, float(f"{value:.5g}")] for ts, value in x]
+                for name, x in recent.items()
+            }
+            self._sparks = (time.time(), found)
+        return found
+
+    def values_changed(self) -> None:
+        """A job is over, nothing that was read before is valid any more."""
+        self._sparks = (0.0, {})
+        self._facts = (0.0, {})
+
     def status(self) -> dict[str, Any]:
         """Everything for the status page."""
         writer = self.writer
@@ -727,6 +986,9 @@ class Service:
             },
             "recording": len(self.loggers),
             "written": self._written(),
+            "messages": self.messages(),
+            "held": len(self.held.items),
+            "job": self.care.status(),
             "label_lost": self.settings.label if self._label_lost else None,
             "rejections": [
                 {"measurement": name, "at": at, "text": reason}
@@ -745,6 +1007,17 @@ class Service:
         average = sum(self._counts[day] for day in full) / len(full) if full else None
         return {"today": self._counts.get(today, 0), "average": average}
 
+    def activity(self) -> dict[str, Any]:
+        """What was written in the last hours and by whom."""
+        return {
+            "hours": self.stats.hours(),
+            "writers": [
+                {"id": key, "name": self._name(key), "count": count}
+                for key, count in self.stats.writers()[:10]
+            ],
+            **self.stats.sizes(),
+        }
+
     async def database(self) -> dict[str, Any]:
         """Facts about the database for the status page."""
         at, facts = self._facts
@@ -760,7 +1033,8 @@ class Service:
 
     # --- requests of the UI -----------------------------------------------
 
-    def _require_known(self, entity_id: str) -> None:
+    def require_known(self, entity_id: str) -> None:
+        """Refuse an id that never existed."""
         if (
             entity_id not in self.states
             and entity_id not in self._registry
@@ -772,6 +1046,10 @@ class Service:
         """All attributes of an entity, common ones are marked."""
         attributes = self.states.get(entity_id, {}).get("attributes", {})
         chosen = self.settings.rules(entity_id).attributes
+        platform = self._registry.get(entity_id, {}).get("platform")
+        technical = DOMAIN_ATTRIBUTES.get(
+            entity_id.partition(".")[0], set()
+        ) | PLATFORM_ATTRIBUTES.get(platform, set())
         names = {k for k in attributes if k not in ("friendly_name", "device_name")}
         if chosen != "all":
             names |= set(chosen)
@@ -781,6 +1059,7 @@ class Service:
                 "value": _readable(attributes.get(name)),
                 "on": chosen == "all" or name in chosen,
                 "common": name in COMMON_ATTRIBUTES
+                or name in technical
                 or isinstance(attributes.get(name), (list, dict)),
             }
             for name in sorted(names)
@@ -788,7 +1067,7 @@ class Service:
 
     def set_attribute(self, entity_id: str, name: str, on: bool) -> None:
         """Record an attribute or not, the other options stay."""
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         chosen = [a["name"] for a in self._attributes(entity_id) if a["on"]]
         chosen = [x for x in chosen if x != name] + ([name] if on else [])
         self.settings.entity(entity_id).setdefault("rules", {})["attributes"] = chosen
@@ -833,7 +1112,7 @@ class Service:
 
     def entity(self, entity_id: str) -> dict[str, Any]:
         """Details of one entity."""
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         record = self.settings.entities.get(entity_id, {})
         attributes = self.states.get(entity_id, {}).get("attributes", {})
         logger = self.loggers.get(entity_id)
@@ -875,6 +1154,10 @@ class Service:
             "defaults": self.settings.defaults,
             "attributes": self._attributes(entity_id),
             "rejected": logger.rejected if logger else 0,
+            "state_class": attributes.get("state_class"),
+            "counter": is_counter(attributes, self.settings.rules(entity_id)),
+            "condense": record.get("condense"),
+            "reported": state.get("last_reported") if state else None,
             "last_change": str(logger.last_change_ts)
             if logger and logger.last_change_ts
             else None,
@@ -882,7 +1165,7 @@ class Service:
 
     async def set_enabled(self, entity_id: str, on: bool) -> None:
         """Switch in the app: sets or removes the label in HA."""
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         async with self._label_lock:
             if entity_id not in self._registry:
                 # Entities without unique id can't have a label
@@ -936,7 +1219,7 @@ class Service:
 
     def update_entity(self, entity_id: str, data: dict[str, Any]) -> None:
         """Store the options of an entity, valid immediately."""
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         rules = clean_rules(data.get("rules", {}))
         rules.pop("store_switch", None)
         numbers = clean_numbers(data["numbers"]) if "numbers" in data else None
@@ -981,7 +1264,7 @@ class Service:
                 self.settings.measurement(entity_id), self.settings.rules(entity_id)
             )
             if self.ha.connected and (state := self.states.get(entity_id)):
-                self._record(logger.adopt(self._sample(state), time.time_ns()))
+                self._record(logger, logger.adopt(self._sample(state), time.time_ns()))
 
     def global_settings(self) -> dict[str, Any]:
         """Defaults and database access, without the password."""
@@ -1054,6 +1337,17 @@ class Service:
             str(password or "") if username else "",
         )
 
+    def source_client(self, data: dict[str, Any]) -> InfluxV1:
+        """Access to a database that values are taken from."""
+        own = self.settings.connection
+        if str(data.get("url") or "").strip():
+            connection = self._connection(data)
+        else:
+            connection = replace(own, database=str(data.get("database") or "").strip())
+        if not connection.url:
+            raise InvalidSettings("Bitte die Adresse der Datenbank eingeben.")
+        return InfluxV1(self._session, connection)
+
     async def test_connection(
         self, data: dict[str, Any], create: bool = False
     ) -> dict[str, Any]:
@@ -1070,6 +1364,11 @@ class Service:
     async def update_connection(self, data: dict[str, Any]) -> None:
         """Use another database from now on."""
         connection = self._connection(data)
+        old = self.settings.connection
+        if (old.url, old.database) != (connection.url, connection.database):
+            self.stats.forget_sizes()
+            self._size_at = 0.0
+            self.values_changed()
         started = connection.complete and not self.settings.connection.complete
         self.settings.connection = connection
         self.influx.connection = connection
@@ -1079,7 +1378,9 @@ class Service:
         if started:
             for entity_id, logger in self.loggers.items():
                 if state := self.states.get(entity_id):
-                    self._record(logger.start(self._sample(state), time.time_ns()))
+                    self._record(
+                        logger, logger.start(self._sample(state), time.time_ns())
+                    )
         self.writer.retry_now()
 
     # --- values -----------------------------------------------------------
@@ -1099,7 +1400,7 @@ class Service:
         field is an attribute, empty for the value itself. mark is a part of the
         range, the list then only contains its points.
         """
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
         types = await self.influx.fields(name)
         attributes = sorted(
@@ -1201,56 +1502,79 @@ class Service:
                     found.append(point)
         return found
 
+    @contextlib.asynccontextmanager
+    async def _editing(self) -> AsyncIterator[None]:
+        """Alone in the database. A long job is named instead of waiting for it."""
+        if self.care.running:
+            raise NotPossible(
+                f"Gerade läuft „{self.care.job.title}“, bitte das Ende abwarten."
+            )
+        async with self._editing():
+            yield
+
     async def delete_points(
         self, entity_id: str, targets: list[tuple[int, dict[str, str]]], field: str = ""
     ) -> dict[str, Any]:
         """Delete single points or one attribute of them, a copy is kept for undo."""
-        self._require_known(entity_id)
+        async with self._editing():
+            return {"count": (await self.remove_points(entity_id, targets, field)).count}
+
+    async def remove_points(
+        self, entity_id: str, targets: list[tuple[int, dict[str, str]]], field: str
+    ) -> Entry:
+        """Like delete_points, for a job that is already alone."""
+        self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
-        async with self._edit_lock:
-            points = await self._find(name, targets)
-            if not points:
-                raise NotPossible("Diese Werte gibt es nicht mehr.")
-            copy = self.journal.begin(name, "delete")
-            copy.add(points)
-            entry = copy.commit()
-            await self.influx.delete_points(name, [(p.ts, p.tags) for p in points])
-            await self._write_rest(points, field)
-        return {"count": entry.count}
+        points = await self._find(name, targets)
+        if not points:
+            raise NotPossible("Diese Werte gibt es nicht mehr.")
+        copy = self.journal.begin(name, "delete")
+        copy.add(points)
+        entry = copy.commit()
+        await self.influx.delete_points(name, [(p.ts, p.tags) for p in points])
+        await self._write_rest(points, field)
+        return entry
 
     async def delete_range(
         self, entity_id: str, start: int, end: int, field: str = ""
     ) -> dict[str, Any]:
         """Delete a range or one attribute in it, a copy is kept for undo."""
-        self._require_known(entity_id)
+        async with self._editing():
+            return {
+                "count": (await self.remove_range(entity_id, start, end, field)).count
+            }
+
+    async def remove_range(
+        self, entity_id: str, start: int, end: int, field: str
+    ) -> Entry:
+        """Like delete_range, for a job that is already alone."""
+        self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
-        async with self._edit_lock:
-            copy = self.journal.begin(name, "delete")
-            kept: list[Point] = []
-            count = last = 0
-            try:
-                async for points in self.influx.iter_points(name, start, end):
-                    copy.add(points)
-                    last = points[-1].ts
-                    if field:
-                        kept += points
-                        count += sum(
-                            field in p.fields or f"{field}_str" in p.fields
-                            for p in points
-                        )
-                    else:
-                        count += len(points)
-            except BaseException:
-                copy.abort()
-                raise
-            if not count:
-                copy.abort()
-                raise NotPossible("In diesem Zeitraum gibt es keine Werte.")
-            copy.commit(count)
-            # Not beyond the last saved point, new ones may have arrived meanwhile
-            await self.influx.delete_range(name, start, last)
-            await self._write_rest(kept, field)
-        return {"count": count}
+        copy = self.journal.begin(name, "delete")
+        kept: list[Point] = []
+        count = last = 0
+        try:
+            async for points in self.influx.iter_points(name, start, end):
+                copy.add(points)
+                last = points[-1].ts
+                if field:
+                    kept += points
+                    count += sum(
+                        field in p.fields or f"{field}_str" in p.fields for p in points
+                    )
+                else:
+                    count += len(points)
+        except BaseException:
+            copy.abort()
+            raise
+        if not count:
+            copy.abort()
+            raise NotPossible("In diesem Zeitraum gibt es keine Werte.")
+        entry = copy.commit(count)
+        # Not beyond the last saved point, new ones may have arrived meanwhile
+        await self.influx.delete_range(name, start, last)
+        await self._write_rest(kept, field)
+        return entry
 
     async def _write_rest(self, points: list[Point], field: str) -> None:
         """InfluxDB can't delete a single field, so the other ones are written again."""
@@ -1275,9 +1599,9 @@ class Service:
 
         values contains the new texts by field, the empty name is the value itself.
         """
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
-        async with self._edit_lock:
+        async with self._editing():
             points = await self._find(name, [(ts, tags)])
             if not points:
                 raise NotPossible("Diesen Wert gibt es nicht mehr.")
@@ -1327,15 +1651,15 @@ class Service:
 
     async def stored_numbers(self, entity_id: str) -> dict[str, Any]:
         """How many stored values have another number than their text has now."""
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
         return {"count": await self._differing(name, self._mapped(entity_id))}
 
     async def rewrite_numbers(self, entity_id: str) -> dict[str, Any]:
         """Give stored texts their present number, a copy is kept for undo."""
-        self._require_known(entity_id)
+        self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
-        async with self._edit_lock:
+        async with self._editing():
             copy = self.journal.begin(name, "numbers")
             changed: list[Point] = []
             try:
@@ -1435,27 +1759,65 @@ class Service:
     async def undo(self, entity_id: str, entry_id: str) -> dict[str, Any]:
         """Restore the points of an intervention."""
         name = self.settings.measurement(entity_id)
-        async with self._edit_lock:
+        async with self._editing():
             entry = self.journal.get(entry_id)
             if entry is None or entry.measurement != name:
                 raise NotPossible("Dieser Eingriff lässt sich nicht mehr zurücknehmen.")
-            points = await asyncio.to_thread(self.journal.points, entry)
-            changed = []
-            if entry.action == "correct":
-                # Removes the mark of the correction as well
-                changed = points
-            elif entry.action == "numbers":
-                # Only a new point can be without number again
-                changed = [p for p in points if FIELD_VALUE not in p.fields]
-            if len(changed) > SINGLE_DELETES:
-                await self._replace_range(name, changed, points)
-                self.journal.remove(entry_id)
-                return {"count": len(points)}
+            if self.journal.blocked_by(entry):
+                raise NotPossible(
+                    "Danach gab es noch einen Eingriff, bitte zuerst den zurücknehmen."
+                )
+            count = await (
+                self.care.restore(entry) if entry.whole else self.restore(entry)
+            )
+        self.values_changed()
+        return {"count": count}
+
+    async def restore(self, entry: Entry) -> int:
+        """Put back single points or a deleted range."""
+        name = entry.measurement
+        if entry.action == "delete":
+            count = 0
+            for batch in self.journal.batches(entry):
+                await self._write_points(batch)
+                count += len(batch)
+            self.journal.remove(entry.id)
+            return entry.count if entry.count < count else count
+        points = await asyncio.to_thread(self.journal.points, entry)
+        changed = []
+        if entry.action == "correct":
+            # Removes the mark of the correction as well
+            changed = points
+        elif entry.action == "numbers":
+            # Only a new point can be without number again
+            changed = [p for p in points if FIELD_VALUE not in p.fields]
+        if len(changed) > SINGLE_DELETES:
+            await self._replace_range(name, changed, points)
+        else:
             if changed:
                 await self.influx.delete_points(name, [(p.ts, p.tags) for p in changed])
             await self._write_points(points)
-            self.journal.remove(entry_id)
-        return {"count": len(points)}
+        self.journal.remove(entry.id)
+        return len(points)
+
+    def corrected(
+        self, entity_id: str, point: Point, field: str, text: str
+    ) -> dict[str, Any] | None:
+        """New fields of a point for a job, None if it has no such value."""
+        if field:
+            key = field if field in point.fields else f"{field}_str"
+            if key not in point.fields:
+                return None
+            return corrected_attribute(point.fields, key, text)
+        if set(MAIN_FIELDS).isdisjoint(point.fields):
+            return None
+        known = self.settings.entities.get(entity_id, {}).get("numbers", {})
+        return corrected_fields(point.fields, text, known)
+
+    @staticmethod
+    def field_names(field: str, types: dict[str, str]) -> list[str]:
+        """Stored fields of the value itself or of an attribute."""
+        return _field_names(field, types)
 
 
 def _readable(value: Any) -> Any:

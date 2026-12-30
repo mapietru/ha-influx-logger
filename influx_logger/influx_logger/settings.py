@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .guard import CHECKS
 from .influx_v1 import Connection
 from .rules import MODE_ALL, MODE_CHANGES, STORES, Rules, StateNumbers
 
@@ -15,7 +16,10 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_LABEL = "Influx"
 
-_NUMBERS = ("repeat_min", "min_delta", "block_s", "min_value", "max_value", "hold_min")
+_NUMBERS = (
+    "repeat_min", "min_delta", "block_s", "min_value", "max_value", "hold_min",
+    "max_jump", "silent_h",
+)  # fmt: skip
 _SIGNED = ("min_value", "max_value")
 
 
@@ -35,6 +39,14 @@ def clean_rules(data: dict[str, Any]) -> dict[str, Any]:
             if store not in STORES:
                 raise InvalidSettings("Unbekannte Speicherart.")
             result[name] = store
+    if (check := data.get("check")) is not None:
+        if check not in CHECKS:
+            raise InvalidSettings("Unbekannte Prüfung.")
+        result["check"] = check
+    if (zero := data.get("zero")) is not None:
+        if not isinstance(zero, bool):
+            raise InvalidSettings("Unbekannte Prüfung.")
+        result["zero"] = zero
     for name in _NUMBERS:
         if (value := data.get(name)) is None:
             continue
@@ -90,7 +102,7 @@ class Settings:
         self.label_id: str | None = None
         self.defaults: dict[str, Any] = {}
         # entity id -> {on, manual, reg_id, since, rules, measurement, renamed_from,
-        # numbers, free_text}
+        # numbers, seen, condense: {days, seconds, done}}
         self.entities: dict[str, dict[str, Any]] = {}
         if path.exists():
             self._load(json.loads(path.read_text("utf-8")))

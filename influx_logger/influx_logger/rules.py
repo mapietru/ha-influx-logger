@@ -12,6 +12,7 @@ import math
 import re
 from typing import Any
 
+from .guard import CHECK_COUNTER, Guard
 from .lineproto import FieldValue, Point, single_line
 
 SECOND = 1_000_000_000
@@ -28,6 +29,9 @@ FIELD_BOOL = "value_bool"
 FIELD_CHANGED_BY = "logger_changed_by"
 FIELD_REPEATED = "logger_repeated"
 FIELD_CORRECTED = "logger_corrected"
+# Extremes of a condensed value
+FIELD_MIN = "logger_min"
+FIELD_MAX = "logger_max"
 
 # How a state is stored
 STORE_AUTO = "auto"
@@ -118,6 +122,12 @@ class Rules:
     # How states are stored, None: automatic, for on/off as in store_switch
     store: str | None = None
     store_switch: str = STORE_AUTO
+    # Hold back impossible values: drops of counters, a sudden 0, large jumps
+    check: str = CHECK_COUNTER
+    zero: bool = False
+    max_jump: float | None = None
+    # Report the entity if nothing arrives for so many hours
+    silent_h: float | None = None
 
     @classmethod
     def merge(cls, *layers: dict[str, Any]) -> Rules:
@@ -367,6 +377,7 @@ class EntityLogger:
         self.last_change_ts: int | None = None
         self.seen_ts = 0
         self.rejected = 0
+        self.guard = Guard()
 
     def configure(self, measurement: str, rules: Rules) -> None:
         """Change options at runtime, the recording goes on."""
@@ -381,6 +392,8 @@ class EntityLogger:
         other.missing = self.missing
         other.last_change_ts = self.last_change_ts
         other.seen_ts = self.seen_ts
+        # What is waiting comes again from the history
+        other.guard.last = self.guard.last
         return other
 
     def _read(self, sample: Sample) -> _Reading | None:
@@ -412,7 +425,7 @@ class EntityLogger:
     def adopt(self, sample: Sample, now: int) -> list[Point]:
         """After changed options: write the present state if it looks different."""
         reading = self._read(sample)
-        if self.paused or reading is None or self.current is None:
+        if self.paused or reading is None or self.current is None or self.guard.pending:
             return []
         if reading.fields == self.current.fields:
             return []
@@ -420,6 +433,7 @@ class EntityLogger:
 
     def prime(self, sample: Sample) -> None:
         """Take over the present state without writing it."""
+        self.guard.accept(sample.state)
         self.seen_ts = max(self.seen_ts, sample.ts)
         reading = self._read(sample)
         self.paused = reading is None
@@ -430,6 +444,7 @@ class EntityLogger:
 
     def start(self, sample: Sample, now: int) -> list[Point]:
         """Recording was just switched on: write the present value at once."""
+        self.guard.accept(sample.state)
         self.seen_ts = max(self.seen_ts, sample.ts)
         reading = self._read(sample)
         self.paused = reading is None
@@ -441,8 +456,18 @@ class EntityLogger:
 
     def on_sample(self, sample: Sample) -> list[Point]:
         """Process a changed or repeated state, oldest first."""
-        if sample.ts <= self.seen_ts:
+        if sample.ts <= max(self.seen_ts, self.guard.newest):
             return []
+        return self._process(self.guard.check(sample, self.rules))
+
+    def settle(self, state: str | None) -> list[Point]:
+        """End of a history: decide about values that are still held back."""
+        return self._process(self.guard.settle(state, self.rules))
+
+    def _process(self, samples: list[Sample]) -> list[Point]:
+        return [point for sample in samples for point in self._accept(sample)]
+
+    def _accept(self, sample: Sample) -> list[Point]:
         points = self._flush_blocked(sample.ts)
         self.seen_ts = sample.ts
         reading = self._read(sample)
@@ -483,7 +508,11 @@ class EntityLogger:
     def on_tick(self, now: int) -> list[Point]:
         """Regular call: trailing value of a block time and repetition."""
         self._follow_clock(now)
-        points = self._flush_blocked(now)
+        points = self._process(self.guard.expire(now))
+        if self.guard.pending:
+            # The old value may no longer be true, so it is not repeated
+            return points
+        points += self._flush_blocked(now)
         if (
             self.rules.mode != MODE_CHANGES
             or not self.rules.repeat_min
@@ -505,6 +534,8 @@ class EntityLogger:
 
     def _follow_clock(self, now: int) -> None:
         """The clock was wrong and went back: do not wait until it catches up."""
+        if self.guard.newest > now + 10 * SECOND:
+            self.guard.accept("")
         if self.seen_ts <= now + 10 * SECOND:
             return
         self.seen_ts = now
