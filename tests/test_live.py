@@ -382,6 +382,9 @@ async def test_gap_is_filled_from_history(app, ha, influx, kill):
     await asyncio.sleep(0.5)
     await ha.state(entity, 5)
     await eventually(influx, entity, [1, 2, 3, 4, 5], timeout=40)
+    # Times from the history must not cause a second point next to the first
+    await asyncio.sleep(3)
+    assert await influx.values(entity) == [1, 2, 3, 4, 5]
 
 
 async def test_deleted_value_does_not_come_back(app, ha, influx):

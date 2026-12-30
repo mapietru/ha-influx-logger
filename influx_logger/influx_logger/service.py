@@ -43,6 +43,8 @@ STATUS_SENSOR = "sensor.influx_logger_last_write"
 STATUS_INTERVAL = 300
 # HA keeps 10 days of history by default
 GAP_LIMIT_NS = 10 * 86_400 * SECOND
+# Times from the history can differ from the original by one microsecond
+JITTER_NS = 1500
 # The recorder of HA commits every 5 seconds
 GAP_DELAY = 12
 RECENT_SECONDS = 86_400
@@ -280,7 +282,10 @@ class Service:
             await self._load_registry()
         except HomeAssistantError as err:
             _LOGGER.warning("Labels could not be read, the last state stays: %s", err)
-        self._spawn(self._fill_gap(before, time.time_ns(), first))
+        present = {
+            key: to_ns(states[key]["last_updated"]) for key in before if key in states
+        }
+        self._spawn(self._fill_gap(before, present, time.time_ns(), first))
 
     def _ha_disconnected(self) -> None:
         for logger in self.loggers.values():
@@ -369,7 +374,11 @@ class Service:
         self._anchors_ready.set()
 
     async def _fill_gap(
-        self, before: dict[str, EntityLogger], until: int, first: bool
+        self,
+        before: dict[str, EntityLogger],
+        present: dict[str, int],
+        until: int,
+        first: bool,
     ) -> None:
         """Fetch values from the HA history that were missed meanwhile."""
         if first:
@@ -403,7 +412,8 @@ class Service:
             if entity_id not in self.loggers:
                 continue
             anchor = anchors[entity_id]
-            edited = self.journal.touched(logger.measurement, anchor)
+            touched = self.journal.touched(logger.measurement, anchor)
+            edited = {ts + shift for ts in touched for shift in (-1000, 0, 1000)}
             logger.seen_ts = anchor
             if first:
                 # The rules start fresh, the state before the gap is unknown
@@ -412,7 +422,9 @@ class Service:
             for row in history.get(entity_id, []):
                 moment = row.get("lu", row.get("lc"))
                 ts = round(moment * 1_000_000) * 1000
-                if anchor < ts < until:
+                if abs(ts - present.get(entity_id, 0)) < JITTER_NS:
+                    ts = present[entity_id]
+                if anchor + JITTER_NS < ts < until:
                     points += logger.on_sample(Sample(ts, row["s"], row.get("a", {})))
             points = [p for p in points if p.ts > anchor and p.ts not in edited]
             self._record(points)
@@ -431,7 +443,7 @@ class Service:
         if logger is None or logger.last is None:
             return
         reading = logger.last
-        if reading.ts > newer_than and reading.ts not in (edited or ()):
+        if reading.ts > newer_than + JITTER_NS and reading.ts not in (edited or ()):
             self._record(
                 [
                     Point(
