@@ -372,7 +372,10 @@ async def test_condense(page, app, influx, data):
     await job(page, "Alte Werte verdichten")
     await page.select_option("#job-entity", data)
     await page.select_option("#job-days", "7")
-    await expect(page.locator("#jobbar")).to_contain_text("Es gibt nichts zu verdichten")
+    # One value per hour, only the outlier shares a slot with another one
+    await expect(page.locator("#jobbar")).to_contain_text(
+        re.compile(r"Aus 55\d Werten werden 55\d")
+    )
     await page.select_option("#job-seconds", "3600")
     await page.locator("#main .switch").click()
     await confirm(page, "Aus ")
