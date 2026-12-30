@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .influx_v1 import Connection
-from .rules import MODE_ALL, MODE_CHANGES, Rules
+from .rules import MODE_ALL, MODE_CHANGES, STORES, Rules, StateNumbers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +30,11 @@ def clean_rules(data: dict[str, Any]) -> dict[str, Any]:
         if mode not in (MODE_CHANGES, MODE_ALL):
             raise InvalidSettings("Unbekannte Aufzeichnungsart.")
         result["mode"] = mode
+    for name in ("store", "store_switch"):
+        if (store := data.get(name)) is not None:
+            if store not in STORES:
+                raise InvalidSettings("Unbekannte Speicherart.")
+            result[name] = store
     for name in _NUMBERS:
         if (value := data.get(name)) is None:
             continue
@@ -58,6 +63,22 @@ def clean_rules(data: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def clean_numbers(data: Any) -> dict[str, float | None]:
+    """Check the numbers for texts, None means text only."""
+    if not isinstance(data, dict) or len(data) > 200:
+        raise InvalidSettings("Zu viele Texte.")
+    for text, number in data.items():
+        if not text.strip() or len(text) > 255 or "\n" in text:
+            raise InvalidSettings("Dieser Text geht nicht.")
+        if number is not None and (
+            isinstance(number, bool)
+            or not isinstance(number, (int, float))
+            or not abs(number) < 1e15
+        ):
+            raise InvalidSettings("Bitte nur Zahlen eingeben.")
+    return dict(data)
+
+
 class Settings:
     """Defaults, database access and the options of each entity."""
 
@@ -65,8 +86,11 @@ class Settings:
         self._path = path
         self.connection = Connection()
         self.label = DEFAULT_LABEL
+        # Known id, so that a label renamed in HA is still found
+        self.label_id: str | None = None
         self.defaults: dict[str, Any] = {}
-        # entity id -> {on, manual, reg_id, since, rules, measurement, renamed_from}
+        # entity id -> {on, manual, reg_id, since, rules, measurement, renamed_from,
+        # numbers, free_text}
         self.entities: dict[str, dict[str, Any]] = {}
         if path.exists():
             self._load(json.loads(path.read_text("utf-8")))
@@ -74,6 +98,7 @@ class Settings:
     def _load(self, data: dict[str, Any]) -> None:
         self.connection = Connection(**data.get("connection", {}))
         self.label = data.get("label", DEFAULT_LABEL)
+        self.label_id = data.get("label_id")
         self.defaults = data.get("defaults", {})
         self.entities = data.get("entities", {})
 
@@ -89,6 +114,7 @@ class Settings:
                 "password": connection.password,
             },
             "label": self.label,
+            "label_id": self.label_id,
             "defaults": self.defaults,
             "entities": self.entities,
         }
@@ -108,6 +134,10 @@ class Settings:
         """Effective options."""
         own = self.entities.get(entity_id, {}).get("rules", {})
         return Rules.merge(self.defaults, own)
+
+    def numbers(self, entity_id: str) -> StateNumbers:
+        """Numbers for the texts of an entity."""
+        return StateNumbers(self.entity(entity_id))
 
     def measurement(self, entity_id: str) -> str:
         """Name in InfluxDB."""

@@ -4,7 +4,7 @@ import asyncio
 import itertools
 import time
 
-from conftest import DATABASE, wait_for
+from conftest import DATABASE, HA_URL, INFLUX_URL, wait_for
 import pytest
 
 
@@ -70,7 +70,7 @@ async def test_switch_without_unique_id(app, ha, influx):
     await eventually(influx, "sensor.simple", [5])
     for state in (5, 6, 6, "unavailable", 6, 7.5):
         await ha.state("sensor.simple", state, friendly_name="Einfach, Küche")
-    await eventually(influx, "sensor.simple", [5, 6, 7.5])
+    await eventually(influx, "sensor.simple", [5, 6, 6, 7.5])
     row = (await influx.rows("sensor.simple"))[0]
     assert {k: v for k, v in row.items() if k != "time"} == {
         "value": 5,
@@ -81,7 +81,7 @@ async def test_switch_without_unique_id(app, ha, influx):
     await app.enable("sensor.simple", False)
     await ha.state("sensor.simple", 8)
     await asyncio.sleep(2)
-    assert await influx.values("sensor.simple") == [5, 6, 7.5]
+    assert await influx.values("sensor.simple") == [5, 6, 6, 7.5]
 
 
 async def test_label_in_home_assistant(app, ha, influx):
@@ -131,7 +131,7 @@ async def test_who_changed_it(app, ha, influx):
         return found if len(found) >= 5 else None
 
     found = (await wait_for(rows))[-3:]
-    assert [(r["value"], r["state"], r["changed_by"]) for r in found] == [
+    assert [(r["value"], r["state"], r["logger_changed_by"]) for r in found] == [
         (1, "on", "automation.lampe_folgt_start"),
         (0, "off", "script.aus"),
         (1, "on", "Tester"),
@@ -145,7 +145,7 @@ async def test_repeat_after_time(app, ha, influx):
     await asyncio.sleep(10)
     rows = await influx.rows("sensor.standby")
     assert 3 <= len(rows) <= 5
-    assert [r.get("repeated") for r in rows][:3] == [None, True, True]
+    assert [r.get("logger_repeated") for r in rows][:3] == [None, True, True]
     gaps = [b["time"] - a["time"] for a, b in itertools.pairwise(rows)]
     assert set(gaps) == {3_000_000_000}
     await app.rules("sensor.standby")
@@ -153,6 +153,43 @@ async def test_repeat_after_time(app, ha, influx):
     count = len(await influx.values("sensor.standby"))
     await asyncio.sleep(5)
     assert len(await influx.values("sensor.standby")) == count
+
+
+async def test_outage_of_a_whole_source(app, ha, influx):
+    """KNX tunnel or MQTT broker away: many entities at once, all come back."""
+    names = [f"sensor.bus_{i}" for i in range(20)]
+
+    async def everyone(states):
+        await asyncio.gather(
+            *(ha.state(n, s) for n, s in zip(names, states, strict=True))
+        )
+
+    values_before = list(range(20))
+    await everyone(values_before)
+    for name in names:
+        await app.rules(name, repeat_min=0.05)
+        await app.enable(name)
+    await asyncio.sleep(5)
+    await everyone(["unavailable"] * 20)
+    await asyncio.sleep(3)
+    before = {name: await influx.values(name) for name in names}
+    assert min(map(len, before.values())) >= 2
+    await asyncio.sleep(7)
+    # No invented values while the source is away
+    assert {name: await influx.values(name) for name in names} == before
+    # Half of them return with the same value, the others with a new one
+    returned = [i if i % 2 else i + 100 for i in range(20)]
+    back = time.time_ns()
+    await everyone(returned)
+    await asyncio.sleep(5)
+    for name, value in zip(names, returned, strict=True):
+        rows = await influx.rows(name, '"value","logger_repeated"')
+        found = [row for row in rows if row["time"] >= back]
+        assert {row["value"] for row in found} == {value}
+        assert "logger_repeated" not in found[0]
+        assert found[1]["logger_repeated"] is True
+        assert found[0]["time"] - rows[-len(found) - 1]["time"] > 9e9
+        await app.enable(name, False)
 
 
 async def test_every_received_value(app, ha, influx):
@@ -172,9 +209,9 @@ async def test_every_received_value(app, ha, influx):
 
 async def test_attributes_and_limits(app, ha, influx):
     await ha.state("climate.room", "heat", current_temperature=20.5, hvac_action="idle")
-    await app.enable("climate.room")
     chosen = ["current_temperature", "hvac_action"]
     await app.rules("climate.room", attributes=chosen)
+    await app.enable("climate.room")
     await ha.state("climate.room", "heat", current_temperature=21, hvac_action="heating")
 
     async def rows():
@@ -188,7 +225,14 @@ async def test_attributes_and_limits(app, ha, influx):
         "heating",
     )
     view = await values(app, "climate.room")
-    assert view["summary"]["last"]["v"] == "heat"
+    # Only text is known without a fixed list, so the numbers start at 2
+    assert view["summary"]["last"] | {"t": 0} == {"t": 0, "v": 2, "s": "heat"}
+    detail = await app.get("entities/climate.room")
+    assert detail["attributes"] == [
+        {"name": "current_temperature", "value": 21},
+        {"name": "hvac_action", "value": "heating"},
+    ]
+    assert (detail["kind"], detail["numbers"]) == ("text", {"heat": 2})
     await ha.state("sensor.limited", 3)
     await app.enable("sensor.limited")
     await app.rules("sensor.limited", max_value=60, decimals=1)
@@ -424,6 +468,254 @@ async def test_type_conflict_is_shown_and_does_not_block(app, ha, influx):
     status = await app.get("status")
     assert [r["measurement"] for r in status["rejections"]] == ["sensor.conflict"]
     assert status["buffer"]["memory"] == 0
+
+
+async def test_conflict_of_an_attribute_keeps_the_value(app, ha, influx):
+    await influx.write("sensor.position,entity_id=position place_str=1")
+    await ha.state("sensor.position", 1, place="top", note='a,b="c" d')
+    await app.rules("sensor.position", attributes="all")
+    await app.enable("sensor.position")
+    for state in (2, 3):
+        await ha.state("sensor.position", state, place="low", note='a,b="c" d')
+    await eventually(influx, "sensor.position", [1, 2, 3])
+    rows = await influx.rows("sensor.position")
+    assert rows[-1]["note_str"] == 'a,b="c" d'
+    refused = {
+        r["measurement"]: r["text"] for r in (await app.get("status"))["rejections"]
+    }
+    assert "ohne dieses Feld" in refused["sensor.position"]
+
+
+async def test_store_as(app, ha, influx):
+    entity = "binary_sensor.store"
+    await ha.state(entity, "on")
+    await app.enable(entity)
+    await app.rules(entity, store="bool")
+    await ha.state(entity, "off")
+    await app.rules(entity, store="number")
+    await ha.state(entity, "on")
+    await app.rules(entity, store="text")
+
+    async def rows():
+        found = await influx.rows(entity, '"value","value_bool","state"')
+        return found if len(found) == 6 else None
+
+    found = [{k: v for k, v in r.items() if k != "time"} for r in await wait_for(rows)]
+    # After each change of the option the present state is written once more
+    assert found == [
+        {"value": 1, "state": "on"},
+        {"value_bool": True},
+        {"value_bool": False},
+        {"value": 0},
+        {"value": 1},
+        {"state": "on"},
+    ]
+    view = await values(app, entity)
+    assert [value for _, value in view["chart"]] == [1, 1, 0, 0, 1]
+    assert view["summary"]["count"] == 5
+    point = next(p for p in view["points"] if p["value"] == 0)
+    change = {"time": point["time"], "tags": point["tags"], "value": "1"}
+    await app.request("POST", f"entities/{entity}/correct", change)
+    view = await values(app, entity)
+    assert [value for _, value in view["chart"]].count(0) == 1
+    await app.request(
+        "POST", f"entities/{entity}/undo", {"entry": view["journal"][0]["id"]}
+    )
+    view = await values(app, entity)
+    assert [value for _, value in view["chart"]] == [1, 1, 0, 0, 1]
+
+
+async def test_numbers_for_texts(app, ha, influx):
+    entity = "sensor.machine"
+    options = ["idle", "run", "done"]
+    await ha.state(entity, "run", options=options)
+    # Looking at an entity assigns nothing yet, but shows what would happen
+    detail = await app.get(f"entities/{entity}")
+    assert detail["numbers"] == {"idle": 0, "run": 1, "done": 2}
+    assert detail["written"] == {"state": "run", "value": 1}
+    await app.enable(entity)
+    await ha.state(entity, "done", options=options)
+    await eventually(influx, entity, [1, 2])
+    numbers = {"idle": 0, "run": 10, "done": None}
+    body = {"rules": {}, "measurement": None, "numbers": numbers}
+    await app.request("PUT", f"entities/{entity}", body)
+    for state in ("run", "broken", "done"):
+        await ha.state(entity, state, options=options)
+    # "done" was written as text only, once after the change and once at the end
+    await eventually(influx, entity, [1, 2, 10, 11])
+    await asyncio.sleep(2)
+    rows = await influx.rows(entity, '"value","state"')
+    assert [r["state"] for r in rows] == ["run", "done", "done", "run", "broken", "done"]
+    assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": 11}
+    await app.stop()
+    await app.start()
+    assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": 11}
+
+
+async def test_device_area_and_floor(app, ha):
+    floor = await ha.command("config/floor_registry/create", name="Oben", level=1)
+    area = await ha.command(
+        "config/area_registry/create", name="Bad", floor_id=floor["floor_id"]
+    )
+    await ha.command(
+        "config/entity_registry/update",
+        entity_id="input_boolean.start",
+        area_id=area["area_id"],
+    )
+
+    async def placed():
+        found = {e["id"]: e for e in await app.get("entities")}["input_boolean.start"]
+        return (found["area"], found["floor"], found["level"]) == ("Bad", "Oben", 1)
+
+    await wait_for(placed)
+
+
+async def test_renamed_label_switches_nothing_off(app, ha):
+    await app.enable("input_boolean.start")
+    labels = await ha.command("config/label_registry/list")
+    label = next(x["label_id"] for x in labels if x["name"] == "Influx")
+
+    async def is_on():
+        found = {e["id"]: e for e in await app.get("entities")}
+        return found["input_boolean.start"]["on"]
+
+    async def name():
+        return (await app.get("settings"))["label"]
+
+    await ha.command("config/label_registry/update", label_id=label, name="Datenbank")
+    await wait_for(lambda: _equal(name, "Datenbank"))
+    assert await is_on()
+    # A new name entered in the app renames the label in HA
+    await app.request("PUT", "settings/label", {"label": "Influx"})
+    labels = await ha.command("config/label_registry/list")
+    assert {x["label_id"]: x["name"] for x in labels}[label] == "Influx"
+    assert await is_on()
+
+
+async def _equal(get, expected):
+    return await get() == expected
+
+
+async def test_history_of_home_assistant_is_taken_over(app, ha, influx):
+    entity = "sensor.late"
+    for state in (1, 2, "unavailable", 3):
+        await ha.state(entity, state)
+    # The recorder commits every 5 seconds
+    await asyncio.sleep(7)
+    await app.enable(entity)
+    await eventually(influx, entity, [3])
+    path = f"entities/{entity}/history"
+    assert (await app.get(path))["count"] == 3
+    assert await influx.values(entity) == [3]
+    assert (await app.request("POST", path, {}))["count"] == 3
+    assert await influx.values(entity) == [1, 2, 3, 3]
+    assert (await app.get(path))["count"] == 0
+    # The time while it was switched off, and nothing before
+    await app.enable(entity, False)
+    await ha.state(entity, 4)
+    await ha.state(entity, 5)
+    await asyncio.sleep(7)
+    await app.enable(entity)
+    await eventually(influx, entity, [1, 2, 3, 3, 5])
+    assert (await app.request("POST", path, {}))["count"] == 2
+    assert await influx.values(entity) == [1, 2, 3, 3, 4, 5, 5]
+
+
+async def test_gap_with_another_writer(app, ha, influx):
+    for entity in ("sensor.own", "sensor.shared"):
+        await ha.state(entity, 1)
+        await app.enable(entity)
+    await eventually(influx, "sensor.own", [1])
+    await app.stop()
+    await ha.state("sensor.own", 2)
+    # Older than the minute that is always read again
+    await asyncio.sleep(65)
+    await ha.state("sensor.own", 3)
+    await influx.write("sensor.shared,domain=sensor,entity_id=shared value=9")
+    await app.start()
+    await eventually(influx, "sensor.own", [1, 2, 3], timeout=40)
+
+
+async def test_same_format_as_home_assistant(app, ha, influx, session):
+    """HA's own integration writes the same states into another database."""
+    database = "influx_logger_ha"
+    await influx.query(f'DROP DATABASE "{database}"')
+    await influx.query(f'CREATE DATABASE "{database}"')
+
+    async def flow(path, data):
+        async with session.post(
+            f"{HA_URL}/api/config/config_entries/flow{path}",
+            json=data,
+            headers={"Authorization": f"Bearer {ha.token}"},
+        ) as response:
+            return await response.json()
+
+    step = await flow("", {"handler": "influxdb"})
+    path = "/" + step["flow_id"]
+    await flow(path, {"next_step_id": "configure_v1"})
+    access = app.access(url=INFLUX_URL, database=database) | {"verify_ssl": False}
+    assert (await flow(path, access))["type"] == "create_entry"
+
+    attributes = {
+        "friendly_name": "Test, Küche",
+        "unit_of_measurement": "W",
+        "voltage": "231 V",
+        "since": "2026-12-30T16:00:00+00:00",
+        "active": True,
+        "list": [1, 2],
+        "value": 7,
+        "changed_by": 4711,
+    }
+    cases = {
+        "sensor.same": ("5", "6.5"),
+        "binary_sensor.same": ("on", "off"),
+        "lock.same": ("locked", "unlocked"),
+        "cover.same": ("closed", "open"),
+        "person.same": ("home", "not_home"),
+        "sensor.same_text": ("tilted", "wide"),
+    }
+    for entity, states in cases.items():
+        await ha.state(entity, states[0], **attributes)
+        await app.rules(entity, attributes="all")
+        await app.enable(entity)
+    for entity, states in cases.items():
+        for state in (states[1], states[0], states[1]):
+            await ha.state(entity, state, **attributes)
+
+    async def stored(name, entity):
+        found = {}
+        for series in await influx.query(f'SELECT * FROM "{entity}" GROUP BY *', name):
+            tags = tuple(sorted(series["tags"].items()))
+            for row in series["values"]:
+                fields = dict(zip(series["columns"], row, strict=True))
+                found[fields.pop("time"), tags] = {
+                    k: v
+                    for k, v in fields.items()
+                    if v is not None and not k.startswith("logger_")
+                }
+        return found
+
+    for entity in cases:
+
+        async def complete(entity=entity):
+            both = [await stored(name, entity) for name in (DATABASE, database)]
+            return both if min(map(len, both)) >= 4 else None
+
+        own, theirs = await wait_for(complete)
+        # The first point differs, the app writes it when it is switched on
+        same = sorted(theirs)[-3:]
+        assert sorted(own)[-3:] == same
+        if entity == "sensor.same_text":
+            # Numbers for texts are an addition of the app
+            for key in same:
+                assert own[key].pop("value") in (2, 3)
+                assert own[key].pop("value_") == theirs[key].pop("value")
+        assert [own[key] for key in same] == [theirs[key] for key in same]
+        # HA can go on writing into the database of the app
+        await influx.query(
+            f'SELECT * INTO "{DATABASE}"."autogen"."{entity}"'
+            f' FROM "{database}"."autogen"."{entity}" GROUP BY *'
+        )
 
 
 async def test_status_sensor(ha):

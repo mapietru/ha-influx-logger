@@ -1,12 +1,13 @@
 """Recording rules, times in seconds for readability."""
 
-from influx_logger.lineproto import Point, to_line
+from influx_logger.lineproto import Point, to_line, without_field
 from influx_logger.rules import (
     MILLISECOND,
     SECOND,
     EntityLogger,
     Rules,
     Sample,
+    StateNumbers,
     build_tags,
 )
 import pytest
@@ -27,7 +28,7 @@ class Run:
             value = p.fields.get("value", p.fields.get("state"))
             time = p.ts / SECOND
             self.out.append(
-                (time, value, "r") if "repeated" in p.fields else (time, value)
+                (time, value, "r") if "logger_repeated" in p.fields else (time, value)
             )
 
     def at(self, time, state, **attributes):
@@ -69,7 +70,14 @@ def test_repeat_after_standstill_uses_present_time():
 
 def test_repeat_pauses_without_value():
     run = Run(repeat_min=1).at(1, 5).at(2, "unavailable").tick(100).at(110, 5).tick(111)
-    assert run.out == [(1, 5), (111, 5, "r")]
+    # The first value after the outage is written, the repetition starts there
+    assert run.out == [(1, 5), (110, 5)]
+    assert run.tick(169, 170).out[2:] == [(170, 5, "r")]
+
+
+def test_same_value_after_outage_is_written_once():
+    run = Run(min_delta=5).at(1, 10).at(2, "unavailable").at(3, "unknown")
+    assert run.at(4, 11).at(5, 11).at(6, 12).out == [(1, 10), (4, 11)]
 
 
 def test_repeat_right_after_switching_on():
@@ -161,7 +169,7 @@ def test_state_and_value():
     fields = [
         logger.on_sample(Sample(i + 1, s))[0].fields for i, s in enumerate(["on", "abc"])
     ]
-    assert fields == [{"state": "on", "value": 1.0}, {"state": "abc"}]
+    assert fields == [{"state": "on", "value": 1.0}, {"state": "abc", "value": 2.0}]
 
 
 def test_attributes():
@@ -174,7 +182,12 @@ def test_attributes():
     }
     logger = EntityLogger(E, E, Rules(attributes=("current_temperature", "value")))
     point = logger.on_sample(Sample(1, "heat", attributes))[0]
-    assert point.fields == {"state": "heat", "current_temperature": 20.5, "value_": 3.0}
+    assert point.fields == {
+        "state": "heat",
+        "value": 2.0,
+        "current_temperature": 20.5,
+        "value_": 3.0,
+    }
     assert logger.on_sample(Sample(2, "heat", attributes | {"hvac_action": "idle"})) == []
     changed = logger.on_sample(
         Sample(3, "heat", attributes | {"current_temperature": 21})
@@ -188,8 +201,8 @@ def test_attributes():
 def test_changed_by_only_at_the_change():
     logger = EntityLogger(E, E, Rules(repeat_min=1))
     point = logger.on_sample(Sample(SECOND, "on", {}, "automation.a"))[0]
-    assert point.fields["changed_by"] == "automation.a"
-    assert "changed_by" not in logger.on_tick(61 * SECOND)[0].fields
+    assert point.fields["logger_changed_by"] == "automation.a"
+    assert "logger_changed_by" not in logger.on_tick(61 * SECOND)[0].fields
 
 
 def test_tags_with_alias():
@@ -219,3 +232,139 @@ def test_line_protocol():
         "a\\ b\\,c,back=x\\\\ ,friendly_name=Küche\\,\\ oben\\=1"
         ' value=1.5,n=3i,ok=true,t="a \\"b\\"\\\\ c" 5'
     )
+
+
+def fields_of(state, rules=None, record=None, entity=E, **attributes):
+    logger = EntityLogger(entity, entity, rules or Rules(), StateNumbers(record or {}))
+    return logger.preview(Sample(1, state, attributes))
+
+
+def test_attributes_like_home_assistant():
+    fields = fields_of(
+        "5",
+        Rules(attributes="all"),
+        volt="231 V",
+        time=7,
+        changed_by=4711,
+        ok=True,
+        many=[1, 2],
+        value=3,
+        version="1.2.3",
+    )
+    assert fields == {
+        "value": 5.0,
+        "volt": 231.0,
+        "volt_str": "231 V",
+        "time_": 7.0,
+        "changed_by": 4711.0,
+        "ok": 1.0,
+        "many_str": "[1, 2]",
+        "value_": 3.0,
+        "version_str": "1.2.3",
+    }
+
+
+@pytest.mark.parametrize(
+    ("store", "on", "number"),
+    [
+        ("auto", {"state": "on", "value": 1.0}, {"value": 5.5}),
+        ("number", {"value": 1.0}, {"value": 5.5}),
+        ("text", {"state": "on"}, {"state": "5.5"}),
+        ("bool", {"value_bool": True}, {"value": 5.5}),
+    ],
+)
+def test_store_as(store, on, number):
+    assert fields_of("on", Rules(store=store)) == on
+    assert fields_of("5.5", Rules(store=store)) == number
+    # The default for on/off must not change numbers or texts
+    default = Rules(store_switch=store)
+    assert fields_of("on", default) == on
+    assert fields_of("5.5", default) == {"value": 5.5}
+    assert fields_of("abc", default) == {"state": "abc", "value": 2.0}
+    assert fields_of("on", Rules(store="auto", store_switch=store)) == {
+        "state": "on",
+        "value": 1.0,
+    }
+
+
+def test_true_false():
+    assert fields_of("True") == {"state": "True", "value": 1.0}
+    assert fields_of("false") == {"state": "false", "value": 0.0}
+
+
+def test_switching_as_number_ignores_min_delta():
+    run = Run(store="number", min_delta=5)
+    run.at(1, "on").at(2, "off").at(3, 10).at(4, 12)
+    assert run.out == [(1, 1), (2, 0), (3, 10)]
+
+
+def test_numbers_for_texts():
+    record = {}
+    numbers = StateNumbers(record)
+    # Without a fixed list from 2, because 0 and 1 mean closed and open
+    assert [numbers.get(s, "cover", {}) for s in ("opening", "closing", "opening")] == [
+        2,
+        3,
+        2,
+    ]
+    record["numbers"]["closing"] = 7.5
+    assert numbers.get("closing", "cover", {}) == 7.5
+    assert numbers.get("stopped", "cover", {}) == 8
+    record["numbers"]["stopped"] = None
+    assert numbers.get("stopped", "cover", {}) is None
+
+    # A fixed list in its order, new entries never move the old ones
+    record = {}
+    numbers = StateNumbers(record)
+    assert numbers.get("b", "sensor", {"options": ["a", "b"]}) == 1
+    assert numbers.get("n", "sensor", {"options": ["n", "a", "b"]}) == 2
+    assert record["numbers"] == {"a": 0, "b": 1, "n": 2}
+    numbers = StateNumbers({})
+    assert numbers.get("heat", "climate", {"hvac_modes": ["off", "heat", "auto"]}) == 2
+    assert numbers.known == {"heat": 2, "auto": 3}
+
+
+def test_free_text_gets_no_numbers():
+    record = {}
+    numbers = StateNumbers(record)
+    assert numbers.get("2026-12-30T10:00:00+00:00", "sensor", {}) is None
+    assert numbers.get("x" * 41, "sensor", {}) is None
+    assert numbers.get("Hallo", "input_text", {}) is None
+    assert record == {}
+    for i in range(12):
+        assert numbers.get(f"Text {i}", "sensor", {}) == i + 2
+    assert numbers.get("Text 13", "sensor", {}) is None
+    assert record == {"free_text": True}
+    assert numbers.get("Text 1", "sensor", {}) is None
+    # The user can still assign numbers
+    record["numbers"] = {"Text 1": 5}
+    assert numbers.get("Text 1", "sensor", {}) == 5
+    assert numbers.get("Text 2", "sensor", {}) is None
+
+
+def test_changed_options_are_written_at_once():
+    run = Run(repeat_min=1)
+    run.at(1, "on")
+    run.logger.configure(E, Rules(store="bool", repeat_min=1, hold_min=0))
+    sample = Sample(SECOND, "on")
+    points = run.logger.adopt(sample, 5 * SECOND)
+    assert [(p.ts, p.fields) for p in points] == [(5 * SECOND, {"value_bool": True})]
+    assert run.logger.adopt(sample, 6 * SECOND) == []
+
+
+def test_clock_goes_back():
+    run = Run()
+    run.at(10_000, 1).tick(5).at(6, 2).at(7, 3)
+    assert run.out == [(10_000, 1), (6, 2), (7, 3)]
+
+
+def test_line_without_field():
+    line = to_line(
+        Point('a b"', {"t": 'x"y, z'}, {"value": 1.0, "s_str": 'a,b="c" d', "z": 2.0}, 5)
+    )
+    assert without_field(line, "other", "z") == line
+    rest = without_field(line, 'a b"', "s_str")
+    assert rest == to_line(Point('a b"', {"t": 'x"y, z'}, {"value": 1.0, "z": 2.0}, 5))
+    assert without_field(rest, 'a b"', "z").endswith(" value=1.0 5")
+    only = to_line(Point("a", {}, {"value": 1.0}, 5))
+    assert without_field(only, "a", "value") is None

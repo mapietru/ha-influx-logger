@@ -25,6 +25,9 @@ ruff check . && ruff format --check .
 pytest
 ```
 
+**Regel für Tests:** Jede neue Funktion und jeder behobene Fehler bekommt einen eigenen
+automatischen Test, der ohne die Änderung fehlschlägt.
+
 Die Tests in `tests/test_live.py` brauchen ein frisches Home Assistant und eine InfluxDB 1.x,
 siehe `tests/conftest.py`. Auf GitHub laufen sie bei jeder Änderung und einmal pro Woche
 gegen die aktuelle Version von Home Assistant.

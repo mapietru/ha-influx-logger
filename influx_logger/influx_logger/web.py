@@ -111,6 +111,18 @@ async def _values(request: web.Request) -> web.Response:
     )
 
 
+@routes.get("/api/entities/{id}/history")
+async def _history_preview(request: web.Request) -> web.Response:
+    service, entity_id = request.app[SERVICE], request.match_info["id"]
+    return _json(await service.adopt_history(entity_id, write=False))
+
+
+@routes.post("/api/entities/{id}/history")
+async def _history_adopt(request: web.Request) -> web.Response:
+    service, entity_id = request.app[SERVICE], request.match_info["id"]
+    return _json(await service.adopt_history(entity_id, write=True))
+
+
 @routes.post("/api/entities/{id}/delete")
 async def _delete(request: web.Request) -> web.Response:
     service, entity_id = request.app[SERVICE], request.match_info["id"]

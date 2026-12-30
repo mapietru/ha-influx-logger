@@ -26,3 +26,7 @@ script:
       - action: input_boolean.turn_off
         target:
           entity_id: input_boolean.lampe
+# Default connection is set by the test, only the format is defined here
+influxdb:
+  measurement_attr: entity_id
+  tags_attributes: [friendly_name, device_name]

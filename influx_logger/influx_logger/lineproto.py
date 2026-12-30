@@ -55,3 +55,34 @@ def to_line(point: Point) -> str:
         for key, value in point.fields.items()
     )
     return f"{head} {body} {point.ts}"
+
+
+def _split(line: str, separator: str) -> list[str]:
+    """Split at a separator that is neither escaped nor inside a string."""
+    parts, start, quoted, i = [], 0, False, 0
+    while i < len(line):
+        char = line[i]
+        if char == "\\":
+            i += 1
+        elif char == '"':
+            quoted = not quoted
+        elif char == separator and not quoted:
+            parts.append(line[start:i])
+            start = i + 1
+        i += 1
+    return [*parts, line[start:]]
+
+
+def without_field(line: str, measurement: str, name: str) -> str | None:
+    """A line without one field, None if no field is left."""
+    prefix = _escape_key(measurement)
+    if not line.startswith((prefix + ",", prefix + " ")):
+        return line
+    # A quotation mark in a tag is an ordinary character, so the tags are skipped
+    end = 0
+    while line[end] != " ":
+        end += 2 if line[end] == "\\" else 1
+    body, _, ts = line[end + 1 :].rpartition(" ")
+    unwanted = _escape_key(name) + "="
+    fields = [part for part in _split(body, ",") if not part.startswith(unwanted)]
+    return f"{line[:end]} {','.join(fields)} {ts}" if fields else None

@@ -18,6 +18,9 @@ EVENTS = (
     "state_changed",
     "entity_registry_updated",
     "label_registry_updated",
+    "device_registry_updated",
+    "area_registry_updated",
+    "floor_registry_updated",
     "automation_triggered",
     "script_started",
 )
@@ -201,12 +204,14 @@ class HomeAssistant:
         )
 
     async def history(
-        self, entity_ids: list[str], start_iso: str
+        self, entity_ids: list[str], start_iso: str, end_iso: str | None = None
     ) -> dict[str, list[dict[str, Any]]]:
-        """All recorded states since a time, compressed format."""
+        """All recorded states of a period, compressed format."""
+        end = {"end_time": end_iso} if end_iso else {}
         return await self.command(
             "history/history_during_period",
             start_time=start_iso,
+            **end,
             entity_ids=entity_ids,
             include_start_time_state=False,
             significant_changes_only=False,

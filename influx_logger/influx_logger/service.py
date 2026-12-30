@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import contextlib
+from copy import deepcopy
 from datetime import UTC, datetime
+import json
 import logging
 import os
 from pathlib import Path
@@ -21,6 +24,7 @@ from .influx_v1 import Connection, InfluxError, InfluxV1
 from .journal import Journal
 from .lineproto import Point, single_line, to_line
 from .rules import (
+    FIELD_BOOL,
     FIELD_CHANGED_BY,
     FIELD_CORRECTED,
     FIELD_REPEATED,
@@ -33,8 +37,11 @@ from .rules import (
     STATE_PAIRS,
     EntityLogger,
     Sample,
+    StateNumbers,
+    pair_number,
+    state_kind,
 )
-from .settings import InvalidSettings, Settings, clean_rules
+from .settings import InvalidSettings, Settings, clean_numbers, clean_rules
 from .writer import Writer
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +54,10 @@ GAP_LIMIT_NS = 10 * 86_400 * SECOND
 JITTER_NS = 1500
 # The recorder of HA commits every 5 seconds
 GAP_DELAY = 12
+HISTORY_RETRY = (10, 20, 40, 60)
+# Limits for taking over the history of an entity
+HISTORY_DAYS = 400
+HISTORY_ROWS = 500_000
 RECENT_SECONDS = 86_400
 LIST_LIMIT = 100
 _ENTITY_IDS = re.compile(r"\b[a-z0-9_]+\.[a-z0-9_]+\b")
@@ -85,6 +96,12 @@ class Service:
         self.states: dict[str, dict[str, Any]] = {}
         self._registry: dict[str, dict[str, Any]] = {}
         self._registry_loaded = False
+        self._devices: dict[str, dict[str, Any]] = {}
+        self._areas: dict[str, dict[str, Any]] = {}
+        self._floors: dict[str, dict[str, Any]] = {}
+        self._label_lost = False
+        # When the app stopped or was last seen running, for filling the gap
+        self._stopped_file = data / "stopped"
         self._label_id: str | None = None
         self._users: dict[str, str] = {}
         self._triggers: OrderedDict[str, str] = OrderedDict()
@@ -118,6 +135,7 @@ class Service:
 
     async def stop(self) -> None:
         """Save everything, called when HA stops the app."""
+        self._stopped_file.write_text(str(time.time_ns()), "utf-8")
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -153,6 +171,7 @@ class Service:
             entity_id,
             self.settings.measurement(entity_id),
             self.settings.rules(entity_id),
+            self.settings.numbers(entity_id),
         )
 
     def _record(self, points: list[Point]) -> None:
@@ -180,6 +199,11 @@ class Service:
     async def _tick_loop(self) -> None:
         while True:
             await asyncio.sleep(1 - time.time() % 1)
+            changed = [x.numbers for x in self.loggers.values() if x.numbers.changed]
+            if changed:
+                for numbers in changed:
+                    numbers.changed = False
+                self.settings.save()
             if self.ha.connected:
                 now = time.time_ns()
                 for logger in self.loggers.values():
@@ -240,7 +264,7 @@ class Service:
                 self._triggers[event["context"]["id"]] = data["entity_id"]
                 while len(self._triggers) > 1000:
                     self._triggers.popitem(last=False)
-            case "entity_registry_updated" | "label_registry_updated":
+            case kind if kind.endswith("_registry_updated"):
                 if self._registry_task is None or self._registry_task.done():
                     self._registry_task = self._spawn(self._reload_registry())
 
@@ -295,15 +319,55 @@ class Service:
         async with self._label_lock:
             entries = await self.ha.command("config/entity_registry/list")
             labels = await self.ha.command("config/label_registry/list")
+            await self._load_places()
             self._apply_registry(entries, labels)
+
+    async def _load_places(self) -> None:
+        """Device, area and floor names, only for the display."""
+        try:
+            devices, areas, floors = [
+                await self.ha.command(f"config/{kind}_registry/list")
+                for kind in ("device", "area", "floor")
+            ]
+        except HomeAssistantError as err:
+            _LOGGER.warning("Devices and areas could not be read: %s", err)
+            return
+        self._devices = {device["id"]: device for device in devices}
+        self._areas = {area["area_id"]: area for area in areas}
+        self._floors = {floor["floor_id"]: floor for floor in floors}
+
+    def _place(self, entity_id: str) -> dict[str, Any]:
+        entry = self._registry.get(entity_id, {})
+        device = self._devices.get(entry.get("device_id"), {})
+        area = self._areas.get(entry.get("area_id") or device.get("area_id"), {})
+        floor = self._floors.get(area.get("floor_id"), {})
+        return {
+            "device": device.get("name_by_user") or device.get("name") or "",
+            "area": area.get("name") or "",
+            "floor": floor.get("name") or "",
+            "level": floor.get("level"),
+        }
+
+    def _find_label(self, labels: list[dict[str, Any]]) -> str | None:
+        """The label by its id, so that renaming it in HA switches nothing off."""
+        settings = self.settings
+        found = next((x for x in labels if x["label_id"] == settings.label_id), None)
+        if found is None:
+            wanted = settings.label.casefold()
+            found = next((x for x in labels if x["name"].casefold() == wanted), None)
+        if found and (settings.label_id, settings.label) != (
+            found["label_id"],
+            found["name"],
+        ):
+            settings.label_id, settings.label = found["label_id"], found["name"]
+            settings.save()
+        self._label_lost = found is None and settings.label_id is not None
+        return found["label_id"] if found else None
 
     def _apply_registry(
         self, entries: list[dict[str, Any]], labels: list[dict[str, Any]]
     ) -> None:
-        wanted = self.settings.label.casefold()
-        self._label_id = next(
-            (x["label_id"] for x in labels if x["name"].casefold() == wanted), None
-        )
+        self._label_id = self._find_label(labels)
         self._registry = {entry["entity_id"]: entry for entry in entries}
         changed = self._follow_renames()
         for entry in entries:
@@ -367,6 +431,20 @@ class Service:
 
     # --- gaps -------------------------------------------------------------
 
+    def _last_seen(self, newest: int) -> int:
+        """Until when the app was certainly running before this start.
+
+        The newest point in the database is no proof, HA's own integration can
+        write there as well.
+        """
+        times = []
+        with contextlib.suppress(OSError, ValueError):
+            times.append(int(self._stopped_file.read_text("utf-8")))
+            self._stopped_file.unlink()
+        with contextlib.suppress(KeyError, ValueError):
+            times.append(to_ns(self.states[STATUS_SENSOR]["state"]))
+        return min(newest, max(times) if times else newest - 6 * 3600 * SECOND)
+
     async def _load_anchors(self) -> None:
         measurements = [logger.measurement for logger in self.loggers.values()]
         since = time.time_ns() - GAP_LIMIT_NS
@@ -384,7 +462,7 @@ class Service:
         if first:
             await self._anchors_ready.wait()
             anchors = {
-                key: self._anchors.get(logger.measurement, 0)
+                key: min(until, self._anchors.get(logger.measurement, 0))
                 for key, logger in before.items()
             }
         else:
@@ -397,16 +475,10 @@ class Service:
                     self._write_present(entity_id, 0)
             return
         await asyncio.sleep(max(0, GAP_DELAY - (time.time_ns() - until) / SECOND))
-        start = max(max(known) - 60 * SECOND, until - GAP_LIMIT_NS)
+        seen = self._last_seen(max(known)) if first else max(known)
+        start = max(seen - 60 * SECOND, until - GAP_LIMIT_NS)
         start_iso = datetime.fromtimestamp(start / SECOND, UTC).isoformat()
-        history: dict[str, list[dict[str, Any]]] = {}
-        try:
-            history = await self.ha.history(
-                [k for k, ts in anchors.items() if ts], start_iso
-            )
-        except HomeAssistantError as err:
-            # The history integration can be switched off
-            _LOGGER.warning("Gap could not be filled from the HA history: %s", err)
+        history = await self._history([k for k, ts in anchors.items() if ts], start_iso)
         count = 0
         for entity_id, logger in before.items():
             if entity_id not in self.loggers:
@@ -419,13 +491,21 @@ class Service:
                 # The rules start fresh, the state before the gap is unknown
                 logger.last = logger.current = None
             points: list[Point] = []
+            baseline: Sample | None = None
             for row in history.get(entity_id, []):
                 moment = row.get("lu", row.get("lc"))
                 ts = round(moment * 1_000_000) * 1000
                 if abs(ts - present.get(entity_id, 0)) < JITTER_NS:
                     ts = present[entity_id]
-                if anchor + JITTER_NS < ts < until:
-                    points += logger.on_sample(Sample(ts, row["s"], row.get("a", {})))
+                sample = Sample(ts, row["s"], row.get("a", {}))
+                if first and ts <= anchor + JITTER_NS:
+                    baseline = sample
+                elif anchor + JITTER_NS < ts < until:
+                    if baseline:
+                        # The state before the gap, for minimum difference and steps
+                        logger.prime(baseline)
+                        baseline = None
+                    points += logger.on_sample(sample)
             points = [p for p in points if p.ts > anchor and p.ts not in edited]
             self._record(points)
             count += len(points)
@@ -434,6 +514,88 @@ class Service:
                 self._write_present(entity_id, newest, edited)
         if count:
             _LOGGER.info("%s values filled in from the HA history", count)
+
+    async def adopt_history(self, entity_id: str, write: bool) -> dict[str, Any]:
+        """Take over what HA recorded before the entity was switched on.
+
+        Only the time between the switching on and the last point before it is
+        filled, so nothing that exists is touched.
+        """
+        self._require_known(entity_id)
+        record = self.settings.entities.get(entity_id, {})
+        nothing = {"count": 0, "start": None, "end": None}
+        if not record.get("on"):
+            return nothing
+        name = self.settings.measurement(entity_id)
+        since = int(record.get("since", 0) * SECOND)
+        first = await self.influx.neighbour(name, since, before=False)
+        if first is None:
+            return nothing
+        before = await self.influx.neighbour(name, first, before=True) or 0
+        rows = await self._history_before(entity_id, before, first)
+        # Without writing, new texts must not get a number yet
+        numbers = self.settings.numbers(entity_id)
+        if not write:
+            numbers = StateNumbers(deepcopy(record))
+        logger = EntityLogger(entity_id, name, self.settings.rules(entity_id), numbers)
+        edited = self.journal.touched(name, before)
+        points = [
+            point
+            for ts, row in rows
+            for point in logger.on_sample(Sample(ts, row["s"], row.get("a", {})))
+            if before + JITTER_NS < point.ts < first - JITTER_NS
+            and point.ts not in edited
+        ]
+        if write:
+            for i in range(0, len(points), 5000):
+                await self.writer.send([to_line(p) for p in points[i : i + 5000]])
+        if not points:
+            return nothing
+        return {
+            "count": len(points),
+            "start": str(points[0].ts),
+            "end": str(points[-1].ts),
+        }
+
+    async def _history_before(
+        self, entity_id: str, start: int, end: int
+    ) -> list[tuple[int, dict[str, Any]]]:
+        """Recorded states of a period, day by day to keep the answers small."""
+        day = 86_400 * SECOND
+        rows: list[tuple[int, dict[str, Any]]] = []
+        start = max(start, end - HISTORY_DAYS * day)
+        while end > start and len(rows) < HISTORY_ROWS:
+            begin = max(start, end - day)
+            times = [
+                datetime.fromtimestamp(ts / SECOND, UTC).isoformat()
+                for ts in (begin, end)
+            ]
+            found = (await self.ha.history([entity_id], *times)).get(entity_id, [])
+            rows[:0] = [
+                (round(row.get("lu", row.get("lc")) * 1_000_000) * 1000, row)
+                for row in found
+            ]
+            end = begin
+        return rows
+
+    async def _history(
+        self, entity_ids: list[str], start_iso: str
+    ) -> dict[str, list[dict[str, Any]]]:
+        for delay in (*HISTORY_RETRY, None):
+            while not self.ha.connected:  # noqa: ASYNC110
+                await asyncio.sleep(1)
+            try:
+                return await self.ha.history(entity_ids, start_iso)
+            except HomeAssistantError as err:
+                if delay is None:
+                    # The history integration can be switched off
+                    _LOGGER.warning(
+                        "Gap could not be filled from the HA history: %s", err
+                    )
+                    break
+            # HA has just started, or the connection was lost once more
+            await asyncio.sleep(delay)
+        return {}
 
     def _write_present(
         self, entity_id: str, newer_than: int, edited: set[int] | None = None
@@ -506,6 +668,7 @@ class Service:
                 "dropped": self.buffer.dropped,
             },
             "recording": len(self.loggers),
+            "label_lost": self.settings.label if self._label_lost else None,
             "rejections": [
                 {"measurement": name, "at": at, "text": reason}
                 for name, (at, reason) in sorted(
@@ -545,6 +708,7 @@ class Service:
                     "on": bool(record.get("on")),
                     "renamed": bool(record.get("renamed_from")),
                     "rules": record.get("rules", {}),
+                    **self._place(entity_id),
                     "recent": record.get("since", 0)
                     if record.get("on") and record.get("since", 0) > limit
                     else 0,
@@ -563,16 +727,39 @@ class Service:
         names = {k for k in attributes if k not in ("friendly_name", "device_name")}
         if isinstance(selected, list):
             names |= set(selected)
+        # On a copy, looking at an entity must not assign any numbers
+        copy = deepcopy(record)
+        preview = EntityLogger(
+            entity_id,
+            self.settings.measurement(entity_id),
+            self.settings.rules(entity_id),
+            StateNumbers(copy),
+        )
+        state = self.states.get(entity_id)
+        written = preview.preview(self._sample(state)) if state else {}
         return {
             "id": entity_id,
             "name": str(attributes.get("friendly_name") or entity_id),
+            **self._place(entity_id),
+            "state": state["state"] if state else "unavailable",
+            "unit": attributes.get("unit_of_measurement"),
+            "device_class": attributes.get("device_class"),
+            "kind": state_kind(state["state"])
+            if state and state["state"] not in NO_VALUE_STATES
+            else None,
+            "written": written,
+            "numbers": copy.get("numbers", {}),
+            "free_text": bool(copy.get("free_text")),
             "on": bool(record.get("on")),
             "has_label": entity_id in self._registry,
             "measurement": self.settings.measurement(entity_id),
             "renamed_from": record.get("renamed_from"),
             "rules": record.get("rules", {}),
             "defaults": self.settings.defaults,
-            "attributes": sorted(names),
+            "attributes": [
+                {"name": name, "value": _readable(attributes.get(name))}
+                for name in sorted(names)
+            ],
             "rejected": logger.rejected if logger else 0,
             "last_change": str(logger.last_change_ts)
             if logger and logger.last_change_ts
@@ -597,7 +784,8 @@ class Service:
                     icon="mdi:database-arrow-right",
                     description="Wird von Influx Logger aufgezeichnet",
                 )
-                self._label_id = label["label_id"]
+                self._label_id = self.settings.label_id = label["label_id"]
+                self._label_lost = False
             entry = await self.ha.command(
                 "config/entity_registry/get", entity_id=entity_id
             )
@@ -636,6 +824,8 @@ class Service:
         """Store the options of an entity, valid immediately."""
         self._require_known(entity_id)
         rules = clean_rules(data.get("rules", {}))
+        rules.pop("store_switch", None)
+        numbers = clean_numbers(data["numbers"]) if "numbers" in data else None
         name = str(data.get("measurement") or "").strip() or entity_id
         if "\n" in name or len(name) > 200:
             raise InvalidSettings("Dieser Name geht in InfluxDB nicht.")
@@ -646,6 +836,8 @@ class Service:
                 )
         record = self.settings.entity(entity_id)
         record["rules"] = rules
+        if numbers is not None:
+            record["numbers"] = numbers
         if name == entity_id:
             record.pop("measurement", None)
             record.pop("renamed_from", None)
@@ -668,6 +860,8 @@ class Service:
             logger.configure(
                 self.settings.measurement(entity_id), self.settings.rules(entity_id)
             )
+            if self.ha.connected and (state := self.states.get(entity_id)):
+                self._record(logger.adopt(self._sample(state), time.time_ns()))
 
     def global_settings(self) -> dict[str, Any]:
         """Defaults and database access, without the password."""
@@ -685,7 +879,10 @@ class Service:
 
     def update_defaults(self, data: dict[str, Any]) -> None:
         """Store the defaults."""
-        self.settings.defaults = clean_rules(data)
+        defaults = clean_rules(data)
+        # Only on/off has a default, numbers must not turn into text by accident
+        defaults.pop("store", None)
+        self.settings.defaults = defaults
         for entity_id in self.loggers:
             self._reconfigure(entity_id)
         self.settings.save()
@@ -695,8 +892,21 @@ class Service:
         name = name.strip()
         if not name or len(name) > 60:
             raise InvalidSettings("Bitte einen Namen für das Label eingeben.")
-        self.settings.label = name
-        self.settings.save()
+        async with self._label_lock:
+            labels = await self.ha.command("config/label_registry/list")
+            known = next(
+                (x for x in labels if x["name"].casefold() == name.casefold()), None
+            )
+            if known is None and self._label_id is not None:
+                # A new name for the present label, nothing is switched off
+                await self.ha.command(
+                    "config/label_registry/update", label_id=self._label_id, name=name
+                )
+                self.settings.label_id = self._label_id
+            else:
+                self.settings.label_id = known["label_id"] if known else None
+            self.settings.label = name
+            self.settings.save()
         await self._load_registry()
 
     def _connection(self, data: dict[str, Any]) -> Connection:
@@ -745,7 +955,7 @@ class Service:
         self.influx.connection = connection
         self.settings.save()
         self.writer.connected = None
-        self.writer.rejections.clear()
+        self.writer.forget_rejections()
         if started:
             for entity_id, logger in self.loggers.items():
                 if state := self.states.get(entity_id):
@@ -759,19 +969,16 @@ class Service:
         self._require_known(entity_id)
         name = self.settings.measurement(entity_id)
         summary = await self.influx.summary(name, start, end)
-        chart: list[tuple[int, float]] = []
         points: list[Point] = []
         if summary["count"]:
-            if summary["numeric"]:
-                chart = await self.influx.chart(name, start, end, summary["count"])
             points = await self.influx.points(name, start, end, LIST_LIMIT, True)
+        chart = summary.pop("chart")
+        for key in ("first", "last"):
+            if summary[key]:
+                summary[key]["t"] = str(summary[key]["t"])
         return {
             "measurement": name,
-            "summary": summary
-            | {
-                key: {"t": str(row[0]), "v": row[1]} if row else None
-                for key, row in (("first", summary["first"]), ("last", summary["last"]))
-            },
+            "summary": summary,
             # Milliseconds are enough for drawing
             "chart": [[ts // 1_000_000, value] for ts, value in chart],
             "points": [self._describe(point) for point in points],
@@ -791,12 +998,14 @@ class Service:
             kind = f"aus {point.tags['source']}"
         else:
             kind = ""
-        internal = {FIELD_VALUE, FIELD_STATE, FIELD_CHANGED_BY}
+        internal = {FIELD_VALUE, FIELD_STATE, FIELD_BOOL, FIELD_CHANGED_BY}
         internal |= {FIELD_REPEATED, FIELD_CORRECTED}
         return {
             "time": str(point.ts),
             "tags": point.tags,
-            "value": fields.get(FIELD_VALUE),
+            "value": int(fields[FIELD_BOOL])
+            if FIELD_BOOL in fields
+            else fields.get(FIELD_VALUE),
             "state": fields.get(FIELD_STATE),
             "kind": kind,
             "extra": {k: v for k, v in fields.items() if k not in internal},
@@ -860,7 +1069,8 @@ class Service:
             if not points:
                 raise NotPossible("Diesen Wert gibt es nicht mehr.")
             point = points[0]
-            fields = corrected_fields(point.fields, text)
+            known = self.settings.entities.get(entity_id, {}).get("numbers", {})
+            fields = corrected_fields(point.fields, text, known)
             copy = self.journal.begin(name, "correct")
             copy.add([point])
             copy.commit()
@@ -886,7 +1096,17 @@ class Service:
         return {"count": len(points)}
 
 
-def corrected_fields(fields: dict[str, Any], text: str) -> dict[str, Any]:
+def _readable(value: Any) -> Any:
+    """Attribute value for the display."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 300 else text[:300] + "…"
+
+
+def corrected_fields(
+    fields: dict[str, Any], text: str, numbers: dict[str, float | None] | None = None
+) -> dict[str, Any]:
     """New fields for a corrected value, state and number stay consistent."""
     text = single_line(text.strip())
     if not text or text in NO_VALUE_STATES:
@@ -897,6 +1117,11 @@ def corrected_fields(fields: dict[str, Any], text: str) -> dict[str, Any]:
         number = None
     if number is not None and not abs(number) < float("inf"):
         raise InvalidSettings("Bitte eine Zahl eingeben.")
+    if FIELD_BOOL in fields:
+        value = number if number is not None else pair_number(text)
+        if value not in (0, 1):
+            raise InvalidSettings("Möglich sind 1 oder 0.")
+        return {FIELD_BOOL: bool(value)}
     state = fields.get(FIELD_STATE)
     if state is None:
         if number is None:
@@ -904,12 +1129,23 @@ def corrected_fields(fields: dict[str, Any], text: str) -> dict[str, Any]:
         return {FIELD_VALUE: number}
     if FIELD_VALUE not in fields:
         return {FIELD_STATE: text}
-    pair = next((p for p in STATE_PAIRS if state in p), STATE_PAIRS[0])
-    if number in (0, 1):
-        text = pair[0] if number else pair[1]
-    if text not in pair:
-        raise InvalidSettings(f"Möglich sind 1 ({pair[0]}) oder 0 ({pair[1]}).")
-    return {FIELD_STATE: text, FIELD_VALUE: STATE_NUMBERS[text]}
+    # Text with its number: one determines the other
+    possible: dict[str, float] = {}
+    pair = next((p for p in STATE_PAIRS if state.lower() in p), None)
+    if pair is None and not numbers:
+        pair = STATE_PAIRS[0]
+    for name in pair or ():
+        possible[name] = STATE_NUMBERS[name]
+    for name, assigned in (numbers or {}).items():
+        if assigned is not None:
+            possible.setdefault(name, assigned)
+    possible.setdefault(state, fields[FIELD_VALUE])
+    if text not in possible and number is not None:
+        text = next((name for name, n in possible.items() if n == number), text)
+    if text not in possible:
+        choice = ", ".join(f"{n:g} ({name})" for name, n in possible.items())
+        raise InvalidSettings(f"Möglich sind {choice}.")
+    return {FIELD_STATE: text, FIELD_VALUE: float(possible[text])}
 
 
 __all__ = ["InfluxError", "InvalidSettings", "NotPossible", "Service"]

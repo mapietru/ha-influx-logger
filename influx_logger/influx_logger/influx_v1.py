@@ -30,6 +30,10 @@ class InfluxUnreachable(InfluxError):
     """No usable answer from the database."""
 
 
+class InfluxTooLarge(InfluxError):
+    """More data than the server accepts in one request."""
+
+
 class InfluxRejected(InfluxError):
     """Single values were refused, sending them again is pointless."""
 
@@ -111,6 +115,8 @@ class InfluxV1:
         message = self._message(status, body)
         if status == 400:
             raise InfluxRejected(message)
+        if status == 413:
+            raise InfluxTooLarge(message)
         if status >= 500:
             raise InfluxUnreachable(message)
         raise InfluxError(message)
@@ -161,6 +167,16 @@ class InfluxV1:
                     result[series["name"]] = series["values"][0][0]
         return result
 
+    async def neighbour(self, measurement: str, ts: int, before: bool) -> int | None:
+        """Time of the nearest point before or from a moment on."""
+        sign, order = ("<", "DESC") if before else (">=", "ASC")
+        results = await self.query(
+            f"SELECT * FROM {ident(measurement)} WHERE time {sign} {int(ts)}"
+            f" ORDER BY time {order} LIMIT 1"
+        )
+        series = results[0].get("series")
+        return series[0]["values"][0][0] if series else None
+
     async def _field_types(self, measurement: str) -> dict[str, str]:
         types: dict[str, str] = {}
         results = await self.query(f"SHOW FIELD KEYS FROM {ident(measurement)}")
@@ -178,47 +194,76 @@ class InfluxV1:
         return f"time >= {int(start)} AND time <= {int(end)}"
 
     async def summary(self, measurement: str, start: int, end: int) -> dict[str, Any]:
-        """First, last, smallest, largest value and number of points."""
+        """First, last, smallest, largest value and number of points.
+
+        A change of "store as" can spread the values over several fields.
+        """
         types = await self._field_types(measurement)
-        numeric = types.get("value") in ("float", "integer")
-        name = "value" if numeric else "state"
-        if name not in types:
-            return {"numeric": numeric, "count": 0, "first": None, "last": None}
-        key = ident(name)
+        known = [name for name in ("value", "value_bool", "state") if name in types]
+        result: dict[str, Any] = {"count": 0, "first": None, "last": None}
+        result |= {"min": None, "max": None, "chart": []}
+        if not known:
+            return result
         where = f"FROM {ident(measurement)} WHERE {self._range(start, end)}"
+        keys = ",".join(map(ident, known))
         statements = [
-            f"SELECT first({key}) {where}",
-            f"SELECT last({key}) {where}",
-            f"SELECT count({key}) {where}",
+            f"SELECT {keys} {where} ORDER BY time {order} LIMIT 1"
+            for order in ("ASC", "DESC")
         ]
+        statements += [f"SELECT count({ident(name)}) {where}" for name in known]
+        numeric = types.get("value") in ("float", "integer")
         if numeric:
-            statements += [f"SELECT min({key}) {where}", f"SELECT max({key}) {where}"]
+            statements.append(f"SELECT min(value),max(value) {where}")
         rows = [
             answer["series"][0]["values"][0] if answer.get("series") else None
             for answer in await self.query(";".join(statements))
         ]
-        return {
-            "numeric": numeric,
-            "count": rows[2][1] if rows[2] else 0,
-            "first": rows[0],
-            "last": rows[1],
-            "min": rows[3][1] if numeric and rows[3] else None,
-            "max": rows[4][1] if numeric and rows[4] else None,
+        for key, row in (("first", rows[0]), ("last", rows[1])):
+            if row:
+                found = dict(zip(known, row[1:], strict=True))
+                value = found.get("value")
+                if value is None and found.get("value_bool") is not None:
+                    value = int(found["value_bool"])
+                result[key] = {"t": row[0], "v": value, "s": found.get("state")}
+        counts = {
+            name: rows[2 + i][1] if rows[2 + i] else 0 for i, name in enumerate(known)
         }
+        numbers = counts.get("value", 0) + counts.get("value_bool", 0)
+        # Most texts have a number too and must not count twice
+        result["count"] = max(numbers, counts.get("state", 0))
+        if numeric and (row := rows[-1]):
+            result["min"], result["max"] = row[1:]
+        if numbers:
+            fields = [n for n in known if n != "state" and counts[n]]
+            for name in fields:
+                result["chart"] += await self._chart(
+                    measurement, name, start, end, counts[name]
+                )
+            result["chart"].sort(key=lambda point: point[0])
+        return result
 
-    async def chart(
-        self, measurement: str, start: int, end: int, count: int, width: int = 500
+    async def _chart(
+        self,
+        measurement: str,
+        name: str,
+        start: int,
+        end: int,
+        count: int,
+        width: int = 500,
     ) -> list[tuple[int, float]]:
         """Values for the chart, large ranges as minimum and maximum per slot."""
-        key, source = ident("value"), ident(measurement)
+        key, source = ident(name), ident(measurement)
         where = self._range(start, end)
         if count <= 3 * width:
             results = await self.query(
                 f"SELECT {key} FROM {source} WHERE {where} ORDER BY time"
             )
-            if not results[0].get("series"):
-                return []
-            return [(row[0], row[1]) for row in results[0]["series"][0]["values"]]
+            return [
+                (row[0], float(row[1]))
+                for series in results[0].get("series", [])
+                for row in series["values"]
+                if row[1] is not None
+            ]
         slot = max(1, (end - start) // width)
         results = await self.query(
             f"SELECT min({key}),max({key}) FROM {source} WHERE {where}"
@@ -228,9 +273,9 @@ class InfluxV1:
         for series in results[0].get("series", []):
             for time, low, high in series["values"]:
                 time = max(time, start)
-                points.append((time, low))
+                points.append((time, float(low)))
                 if high != low:
-                    points.append((time + slot // 2, high))
+                    points.append((time + slot // 2, float(high)))
         return points
 
     async def points(
@@ -316,10 +361,7 @@ class InfluxV1:
 _CONFLICT = re.compile(r'input field "(.+?)" on measurement "(.+?)" is type (\w+)')
 
 
-def explain_rejection(message: str) -> tuple[str, str]:
-    """Readable text for refused values: (measurement or "", explanation)."""
-    if match := _CONFLICT.search(message):
-        return match[2], (
-            f"Das Feld „{match[1]}“ hat in InfluxDB einen anderen Typ als der neue Wert."
-        )
-    return "", message
+def conflict(message: str) -> tuple[str, str] | None:
+    """Measurement and field of a refused type."""
+    match = _CONFLICT.search(message)
+    return (match[2], match[1]) if match else None

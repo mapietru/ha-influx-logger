@@ -102,6 +102,18 @@ def test_corrected_fields():
     assert corrected_fields(on, "0") == {"state": "off", "value": 0.0}
     assert corrected_fields(on, "off") == {"state": "off", "value": 0.0}
     assert corrected_fields({"state": "heat"}, "off") == {"state": "off"}
+    bad = {"state": "True", "value": 1.0}
+    assert corrected_fields(bad, "0") == {"state": "false", "value": 0.0}
+    assert corrected_fields({"value_bool": True}, "off") == {"value_bool": False}
+    numbers = {"opening": 2, "closing": 3, "stopped": None}
+    moving = {"state": "opening", "value": 2.0}
+    assert corrected_fields(moving, "3", numbers) == {"state": "closing", "value": 3.0}
+    assert corrected_fields(moving, "closing", numbers) == {
+        "state": "closing",
+        "value": 3.0,
+    }
+    with pytest.raises(InvalidSettings):
+        corrected_fields(moving, "9", numbers)
     for fields, text in (({"value": 1.0}, "abc"), (on, "abc"), ({"value": 1.0}, "nan")):
         with pytest.raises(InvalidSettings):
             corrected_fields(fields, text)
