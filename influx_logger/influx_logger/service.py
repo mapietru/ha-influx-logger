@@ -1509,7 +1509,7 @@ class Service:
             raise NotPossible(
                 f"Gerade läuft „{self.care.job.title}“, bitte das Ende abwarten."
             )
-        async with self._editing():
+        async with self.edit_lock:
             yield
 
     async def delete_points(

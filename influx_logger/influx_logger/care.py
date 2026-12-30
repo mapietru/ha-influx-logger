@@ -327,12 +327,14 @@ class Care:
         return {"size": size + len(content)}
 
     def _client(self, data: dict[str, Any]) -> InfluxV1:
-        """Access to the source, without an address on the own server."""
+        """Access to the source, without an entry it is the own database."""
+        if not str(data.get("url") or data.get("database") or "").strip():
+            data = {"database": self._service.settings.connection.database}
         return self._service.source_client(data)
 
     async def explore(self, data: dict[str, Any]) -> dict[str, Any]:
         """Databases, measurements or fields of a source, to choose from."""
-        client = self._client(data.get("connection") or {})
+        client = self._service.source_client(data.get("connection") or {})
         result: dict[str, Any] = {}
         if not client.connection.database:
             return {

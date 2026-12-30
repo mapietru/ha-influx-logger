@@ -62,7 +62,7 @@ def read(tmp_path, content, only="", encoding="utf-8"):
 
 
 def test_german_file(tmp_path):
-    lines = "Zeit;Raum;Wert (°C)", "01.02.2025 10:00;Bad;21,5", "01.02.2025 10:05;Bad;21,7"
+    lines = "Zeit;Ort;Wert (°C)", "01.02.2025 10:00;a;21,5", "01.02.2025 10:05;a;21,7"
     content = "\r\n".join([*lines, ";;", ""])
     for encoding in ("utf-8", "utf-8-sig", "cp1252", "utf-16"):
         file, rows = read(tmp_path, content, encoding=encoding)

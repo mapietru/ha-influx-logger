@@ -135,6 +135,8 @@ class HomeAssistantControl:
 class InfluxControl:
     """Looks into the database directly."""
 
+    headers = {"Authorization": LOGIN}  # noqa: RUF012
+
     def __init__(self, session):
         self.session = session
 
@@ -184,7 +186,7 @@ class App:
         self.ha = ha
         self.influx = influx
         self.process = None
-        self.port = 18199
+        self.port = int(os.environ.get("APP_PORT", "18199"))
         self.log = open(folder / "app.log", "ab")  # noqa: SIM115
 
     async def start(self, **env):

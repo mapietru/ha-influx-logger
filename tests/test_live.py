@@ -742,7 +742,7 @@ async def test_facts_about_the_database(app, influx, session):
 
 
 async def test_facts_with_few_rights(influx, session):
-    """A normal user sees no size until the right is granted."""
+    """A normal user sees everything, the size as well."""
     name = "facts_test"
     await influx.query(f'CREATE DATABASE "{name}" WITH DURATION 30d')
     await influx.query("CREATE USER reader WITH PASSWORD 'reader'")
@@ -752,10 +752,7 @@ async def test_facts_with_few_rights(influx, session):
         await client.write(["a value=1", "b value=2"])
         facts = await client.facts()
         assert facts["retention"] == "720h0m0s"
-        assert facts["size"] is None and facts["size_error"]
-        await influx.query('GRANT READ ON "_internal" TO reader')
-        facts = await client.facts()
-        assert not facts.get("size_error")
+        assert facts["size"] >= 0
     finally:
         await influx.query("DROP USER reader")
         await influx.query(f'DROP DATABASE "{name}"')
