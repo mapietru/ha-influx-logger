@@ -1,4 +1,5 @@
 -r influx_logger/requirements.txt
 pytest==9.1.1
 pytest-asyncio==1.5.0
+playwright==1.66.1
 ruff

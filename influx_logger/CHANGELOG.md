@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0
+
+**Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
+sie sind. Nach dem Update ändert sich nichts davon von selbst.
+
+Neu
+
+- Neue Oberfläche mit vier Bereichen: Entitäten, Datenpflege, Status, Vorgaben. Verlauf und
+  Regeln einer Entität stehen auf einer Seite, die Liste zeigt kleine Verlaufskurven
+- Datenpflege: Jeder Auftrag hat eine Vorschau und lässt sich 30 Tage lang rückgängig machen
+  - Daten übernehmen aus einer anderen Messreihe oder Datenbank, CSV-Datei oder HA-Statistik
+  - Alte Werte verdichten, einmal oder künftig jede Nacht, mit kleinstem und größtem Wert
+  - Ausreißer suchen, Zeitraum löschen, setzen oder umrechnen, ganze Messreihen löschen
+- Zählersprünge werden geprüft und zurückgehalten, eingeschaltet für `total_increasing`. Je
+  Entität zusätzlich „Plötzliche 0“ und „Größter Sprung“
+- Überwachung: „Melden, wenn nichts kommt“ je Entität und
+  `binary_sensor.influx_logger_problem` für eigene Meldungen
+- Status: wer am meisten schreibt, Werte je Stunde
+
+Geändert
+
+- Die Größe der Datenbank braucht keine besonderen Rechte mehr
+- Lange Zeiträume werden viel schneller gelesen
+- Technische Attribute sind zusammengefasst
+
+Datenformat
+
+- Neue Felder `logger_min` und `logger_max` nur an verdichteten Werten, das Tag `source` nur an
+  übernommenen Werten
+
 ## 0.3.0
 
 **Vor dem Update ein Backup der App anlegen.** Das Datenformat bleibt gleich.

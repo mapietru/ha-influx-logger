@@ -7,6 +7,7 @@ import json
 import time
 
 from conftest import DATABASE, INFLUX_URL, wait_for
+from influx_logger.influx_v1 import Connection, InfluxV1
 import pytest
 import pytest_asyncio
 
@@ -635,3 +636,33 @@ async def test_problem_sensor(ha, app):
     found = await wait_for(exists)
     assert found["attributes"]["device_class"] == "problem"
     assert found["state"] in ("on", "off")
+
+
+async def test_long_ranges_are_read_completely(app, influx):
+    """The windows skip long pauses and lose nothing where many values are close."""
+    name = "sensor.live_windows"
+    start = NOW - 900 * DAY * SECOND
+    dense = [start + i * SECOND // 10 for i in range(23_000)]
+    sparse = [start + (500 + 40 * i) * DAY * SECOND for i in range(9)]
+    lines = [f"{name},source={tag} value=1 {ts}" for ts in dense for tag in "ab"]
+    lines += [f"{name},source=a value=2 {ts}" for ts in sparse]
+    await write(influx, lines)
+    connection = Connection(INFLUX_URL, DATABASE, "admin", "admin")
+    client = InfluxV1(influx.session, connection)
+
+    async def read(first, last, condition=""):
+        return [
+            (point.ts, point.tags["source"])
+            async for points in client.iter_points(name, first, last, condition)
+            for point in points
+        ]
+
+    everything = sorted([(ts, tag) for ts in dense for tag in "ab"]) + [
+        (ts, "a") for ts in sparse
+    ]
+    assert sorted(await read(0, 2**62)) == everything
+    assert sorted(await read(dense[5], sparse[3])) == [
+        x for x in everything if dense[5] <= x[0] <= sparse[3]
+    ]
+    only = await read(0, 2**62, " AND \"source\" = 'b'")
+    assert only == [(ts, "b") for ts in dense]

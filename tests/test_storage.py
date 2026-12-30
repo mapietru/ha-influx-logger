@@ -1,5 +1,9 @@
 """Buffer, undo copies and settings on disk."""
 
+import gzip
+import json
+import time
+
 from influx_logger.buffer import Buffer
 from influx_logger.journal import Journal
 from influx_logger.lineproto import Point
@@ -117,3 +121,55 @@ def test_corrected_fields():
     for fields, text in (({"value": 1.0}, "abc"), (on, "abc"), ({"value": 1.0}, "nan")):
         with pytest.raises(InvalidSettings):
             corrected_fields(fields, text)
+
+
+def test_files_of_version_0_3_0(tmp_path):
+    """Settings and copies made by 0.3.0, nothing gets lost and no job is waiting."""
+    old = {
+        "version": 1,
+        "connection": {"url": "http://db:8086", "database": "x", "username": "u"},
+        "label": "Influx",
+        "label_id": "influx",
+        "defaults": {"mode": "changes", "repeat_min": 30, "attributes": []},
+        "entities": {
+            "sensor.power": {
+                "manual": True,
+                "on": True,
+                "since": 1798671778.3,
+                "rules": {"min_delta": 1, "decimals": 1, "attributes": ["phase"]},
+                "measurement": "old_name",
+            },
+            "sensor.mode": {"rules": {}, "numbers": {"Eco": 4, "Boost": 9}},
+        },
+    }
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(old))
+    settings = Settings(path)
+    settings.save()
+    new = json.loads(path.read_text())
+    assert new["entities"] == old["entities"]
+    assert new["defaults"] == old["defaults"]
+    assert not new.get("condense")
+    assert settings.rules("sensor.power").repeat_min == 30
+    assert settings.rules("sensor.power").min_delta == 1
+    assert settings.measurement("sensor.power") == "old_name"
+
+    folder = tmp_path / "undo"
+    folder.mkdir()
+    number = str(time.time_ns())
+    entry = {
+        "id": number,
+        "measurement": "old_name",
+        "action": "delete",
+        "at": time.time(),
+        "count": 1,
+        "start": 5,
+        "end": 5,
+    }
+    (folder / f"{number}.json").write_text(json.dumps(entry))
+    with gzip.open(folder / f"{number}.points.gz", "wt") as file:
+        file.write('[{"domain": "sensor"}, {"value": 20}, 5, []]\n')
+    journal = Journal(folder)
+    found = journal.get(number)
+    assert [x["id"] for x in journal.everything()] == [number]
+    assert [(p.ts, p.fields) for p in journal.points(found)] == [(5, {"value": 20})]

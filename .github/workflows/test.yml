@@ -15,7 +15,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       influxdb:
         image: influxdb:1.13
@@ -31,6 +31,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements-dev.txt
+      - run: playwright install --with-deps chromium
       - run: ruff check . && ruff format --check .
       - name: Start Home Assistant
         run: |
@@ -54,6 +55,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t influx_logger influx_logger
+      - name: Knows the local time
+        run: |
+          docker run --rm -e TZ=Europe/Berlin influx_logger python -c "
+          import time, zoneinfo
+          zoneinfo.ZoneInfo('Europe/Berlin')
+          assert time.localtime(0).tm_hour == 1"
       - name: Starts and stops cleanly
         run: |
           docker run -d --init --name app influx_logger

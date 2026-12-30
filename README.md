@@ -2,7 +2,8 @@
 
 Home-Assistant-App (früher „Add-on“), die ausgewählte Entitäten nach InfluxDB 1.x schreibt.
 Vorbild ist der InfluxDB-Adapter von ioBroker: Aufzeichnen wird je Entität zur Laufzeit
-eingestellt, Werte lassen sich ansehen, korrigieren und löschen.
+eingestellt, Werte lassen sich ansehen, korrigieren und löschen. Dazu kommen Aufträge zum
+Übernehmen, Verdichten und Bereinigen alter Werte, immer mit Vorschau und Rückgängig.
 
 *Home Assistant app that logs selected entities to InfluxDB 1.x, configurable per entity at
 runtime. The user interface is in German.*
@@ -28,8 +29,8 @@ pytest
 **Regel für Tests:** Jede neue Funktion und jeder behobene Fehler bekommt einen eigenen
 automatischen Test, der ohne die Änderung fehlschlägt.
 
-Die Tests in `tests/test_live.py` brauchen ein frisches Home Assistant und eine InfluxDB 1.x,
-siehe `tests/conftest.py`. Auf GitHub laufen sie bei jeder Änderung und einmal pro Woche
+Die Tests in `tests/test_live*.py` und `tests/test_ui.py` brauchen ein frisches Home Assistant und eine InfluxDB 1.x,
+siehe `tests/conftest.py`, die Klick-Tests dazu `playwright install chromium`. Auf GitHub laufen sie bei jeder Änderung und einmal pro Woche
 gegen die aktuelle Version von Home Assistant.
 
 | Modul | Aufgabe |
@@ -39,5 +40,9 @@ gegen die aktuelle Version von Home Assistant.
 | `ha.py` | WebSocket und REST von Home Assistant |
 | `influx_v1.py` | gesamter Zugriff auf InfluxDB 1.x |
 | `buffer.py`, `writer.py` | Puffer und Schreiben |
-| `journal.py` | Sicherung vor Eingriffen |
+| `care.py` | Aufträge für gespeicherte Werte |
+| `sources.py`, `condense.py` | Quellen zum Übernehmen, Verdichten |
+| `guard.py`, `held.py` | Fehlwerte erkennen und zurückhalten |
+| `stats.py` | Schreibmengen und Größe |
+| `journal.py` | Sicherung vor Eingriffen, Protokoll |
 | `web.py`, `static/` | Oberfläche |

@@ -20,6 +20,8 @@ TIMEOUT = aiohttp.ClientTimeout(total=30, connect=5)
 # Counting and deleting in a large database can take a while
 PATIENT = aiohttp.ClientTimeout(total=600, connect=5)
 CHUNK = 10_000
+# First period read at once, adapts to the number of points
+WINDOW = 86_400 * 1_000_000_000
 DAY_NS = 86_400 * 1_000_000_000
 # Slots of a chart, larger ranges are reduced to the extremes of each slot
 CHART_WIDTH = 500
@@ -587,18 +589,40 @@ class InfluxV1:
     async def iter_points(
         self, measurement: str, start: int, end: int, condition: str = ""
     ) -> AsyncIterator[list[Point]]:
-        """All points of a range in portions, oldest first."""
+        """All points of a range in portions, oldest first.
+
+        Read in windows: InfluxDB opens everything up to the end of the range for
+        each portion, which takes minutes for some million points.
+        """
+        window = WINDOW
         while start <= end:
-            chunk = await self.points(measurement, start, end, CHUNK, condition=condition)
+            until = min(end, start + window)
+            chunk = await self.points(
+                measurement, start, until, CHUNK, condition=condition
+            )
             if not chunk:
-                return
-            if len(chunk) == CHUNK:
+                if until == end:
+                    return
+                following = await self.neighbour(measurement, until + 1, before=False)
+                if following is None:
+                    return
+                # The next points can all be excluded by the condition
+                start = max(following, until + 1)
+                window *= 2
+                continue
+            if len(chunk) < CHUNK // 4:
+                window *= 2
+            elif len(chunk) >= CHUNK:
+                window = max(window // 2, WINDOW // 64)
+            full = len(chunk) >= CHUNK
+            if full:
                 # Several series can share the last timestamp, fetch it as a whole
                 last = chunk[-1].ts
                 chunk = [point for point in chunk if point.ts < last]
                 chunk += await self.points(measurement, last, last, condition=condition)
             yield chunk
-            start = chunk[-1].ts + 1
+            # Without a full portion the window is read completely
+            start = chunk[-1].ts + 1 if full else until + 1
             await asyncio.sleep(0)
 
     async def tag_keys(self, measurement: str) -> list[str]:

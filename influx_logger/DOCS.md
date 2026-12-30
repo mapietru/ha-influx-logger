@@ -3,6 +3,16 @@
 Schreibt ausgewählte Entitäten aus Home Assistant nach InfluxDB 1.x. Alles wird zur
 Laufzeit in der App eingestellt, Home Assistant muss dafür nie neu starten.
 
+| Bereich | Inhalt |
+| --- | --- |
+| **Entitäten** | Was wird aufgezeichnet, Verlauf und Regeln je Entität |
+| **Datenpflege** | Aufträge, die gespeicherte Werte ändern, zurückgehaltene Werte und Protokoll |
+| **Status** | Meldungen, Datenbank, wer am meisten schreibt |
+| **Vorgaben** | Zugang zur Datenbank, Regeln für alle Entitäten, Label |
+
+**Grundregel:** Regeln gelten für neue Werte. Gespeicherte Werte ändern sich nur durch einen
+Eingriff oder Auftrag, den du bestätigst, und das lässt sich 30 Tage lang zurücknehmen.
+
 ## Erste Schritte
 
 1. App starten und in der Seitenleiste öffnen. Fehlt der Eintrag dort, in den
@@ -25,8 +35,7 @@ InfluxDB-Integration weiterlaufen lassen.
 ## Einschalten
 
 - **Schalter in der App.** Er setzt an der Entität in Home Assistant das Label „Influx“ und
-  öffnet ihre Einstellungen. Dort steht, was geschrieben wird, und welche Attribute es gibt.
-  Aufgezeichnet wird sofort.
+  zeigt ihre Regeln. Aufgezeichnet wird sofort.
 - **Label in Home Assistant**, auch für viele Entitäten auf einmal. Die App folgt sofort.
 - **Liste einfügen** unter **Vorgaben**, zum Beispiel den Inhalt einer bisherigen
   YAML-Datei.
@@ -39,33 +48,54 @@ App das unter **Status** an.
 
 ### Attribute
 
-„+2“ hinter einem Namen heißt: Diese Entität hat zwei zusätzliche Attribute. Ein Klick darauf
-klappt sie auf, der Haken zeichnet sie mit auf. **Attribute** über der Liste klappt alle auf.
-Übliche Attribute wie Einheit oder Geräteklasse zählen nicht mit, sie stehen in den
-Einstellungen der Entität.
+Zusätzliche Attribute stehen bei der Entität unter **Attribute mit aufzeichnen**. **Attribute**
+über der Liste zeigt sie auch dort, eingerückt unter der Entität und mit eigenem Schalter.
+Übliche und technische Attribute wie Einheit oder Geräteklasse sind in der Entität
+zusammengefasst.
 
 ### Werte von vor dem Einschalten
 
 Home Assistant bewahrt den genauen Verlauf normalerweise 10 Tage auf. Kennt es Werte aus der
-Zeit vor dem Einschalten, bietet die App sie zum Übernehmen an. Später geht das in den
-**Einstellungen** der Entität mit **Werte aus dem HA-Verlauf übernehmen**. Es gelten dieselben
-Regeln wie beim Aufzeichnen. Vorhandene Werte bleiben unverändert.
+Zeit vor dem Einschalten, bietet die App sie zum Übernehmen an. Später geht das bei der Entität
+mit **HA-Verlauf übernehmen**. Es gelten dieselben Regeln wie beim Aufzeichnen. Vorhandene Werte
+bleiben unverändert. Ältere Werte holt **Daten übernehmen**, siehe „Datenpflege“.
 
-## Wann geschrieben wird
+## Regeln
 
-| Einstellung | Wirkung |
+Unter **Vorgaben** stehen die Regeln für alle Entitäten. Jede Entität kann davon abweichen, ihr
+eigener Wert ist dann hervorgehoben und lässt sich einzeln zurücksetzen. Änderungen gelten
+sofort.
+
+| Regel | Wirkung |
 | --- | --- |
-| Änderungen | Jede Änderung sofort. Das ist der Standard. |
-| Sonst wiederholen | Bleibt der Wert so lange gleich, wird er erneut geschrieben. Jede Änderung startet die Zeit neu. |
-| Mindestdifferenz | Kleinere Änderungen werden übersprungen. Der letzte übersprungene Wert wird vor der nächsten großen Änderung nachgetragen. |
-| Höchstens ein Wert alle | Begrenzt die Datenmenge. Der letzte Wert der Sperrzeit wird danach geschrieben. |
-| Jeder Empfang | Auch gleiche Werte. Dafür fragt die App jede Sekunde nach, wann zuletzt etwas gemeldet wurde. |
+| Schreiben | Bei Änderung ist der Standard. „Jeder Empfang“ schreibt auch gleiche Werte. Dafür fragt die App jede Sekunde nach, wann zuletzt etwas gemeldet wurde. |
+| Gleichen Wert wiederholen | Bleibt der Wert so lange gleich, wird er erneut geschrieben. Jede Änderung startet die Zeit neu. |
+| Kleinste Änderung | Kleinere Änderungen werden übersprungen. Der letzte übersprungene Wert wird vor der nächsten großen Änderung nachgetragen. |
+| Höchstens ein Wert | Begrenzt die Datenmenge. Der letzte Wert der Sperrzeit wird danach geschrieben. |
 | Stufe statt Schräge | Nach längerer Ruhe wird der alte Wert direkt vor der Änderung noch einmal geschrieben. Standard sind 10 Minuten. |
-
-Ein leeres Feld bei einer Entität übernimmt die Vorgabe, eine 0 schaltet sie ab.
+| Zählersprünge zurückhalten | Siehe „Fehlwerte zurückhalten“. |
+| Melden, wenn nichts kommt | Siehe „Überwachung“. Standard ist aus. |
 
 Bei `unavailable` und `unknown` wird nichts geschrieben. MQTT-Sensoren melden gleiche
 Werte nur mit `force_update: true` an Home Assistant.
+
+## Fehlwerte zurückhalten
+
+Manche Zähler melden nach einem Neustart kurz 0 oder einen falschen Stand. In der Datenbank wird
+daraus ein riesiger Verbrauch.
+
+- **Zählersprünge zurückhalten** ist eingeschaltet, gilt aber nur für Entitäten mit
+  `state_class: total_increasing`. Fällt der Stand um mehr als 10 %, wartet die App 2 Minuten.
+  Bleibt es dabei, zum Beispiel nach einem Zählertausch, wird der Wert mit seiner echten Zeit
+  geschrieben. Kommt der alte Stand zurück, war es ein Fehler.
+- **Plötzliche 0 zurückhalten** und **Größter Sprung** prüfen genauso, bei jeder Entität. Sie sind
+  aus und lassen sich nur je Entität einschalten. Leistung, Spannung oder Sollwerte dürfen auf 0
+  fallen, dort bitte aus lassen.
+- **Kleinster** und **größter gültiger Wert** verwerfen alles außerhalb sofort.
+
+Zurückgehaltene Werte gehen nicht verloren: Unter **Datenpflege > Zurückgehaltene Werte** lassen
+sie sich doch schreiben oder verwerfen. Ohne Entscheidung verfallen sie nach 60 Tagen. Geprüft
+wird nur, was in InfluxDB landet, Statistik und Energie-Dashboard von Home Assistant nicht.
 
 ## Wie gespeichert wird
 
@@ -83,7 +113,7 @@ meistens besser.
 **Zahl zu jedem Text:** Bekannte Paare wie Ein und Aus oder offen und zu sind wie in Home
 Assistant 1 und 0, auch auf Deutsch. Hat eine Entität eine feste Liste von Zuständen, zählt die
 App in deren Reihenfolge ab 0. Alle anderen Texte bekommen erst dann eine Zahl, wenn du sie in
-den Einstellungen der Entität einträgst.
+der Entität unter **Zahl zu jedem Text** einträgst.
 
 Mehrere Zahlen werden zusammen gespeichert und gelten für neue Werte. Haben vorhandene Werte
 noch eine andere Zahl, nennt die App ihre Anzahl und passt sie mit **Anpassen** an.
@@ -95,27 +125,95 @@ Version 0.2.0 hat manchen Texten unpassende Zahlen gegeben. Unter **Vorgaben** s
 
 - **Wert oder Attribut:** Graph, Liste und Korrektur zeigen immer genau eines davon.
 - **Zeitraum:** „Alles“ reicht vom ersten bis zum letzten Wert. Die Pfeile blättern um die
-  gewählte Zeitspanne, zum Beispiel einen Tag.
+  gewählte Zeitspanne, zum Beispiel einen Tag. Mit den Datumsfeldern geht jeder Zeitraum.
 - **Bereich markieren:** im Graph mit Maus oder Finger ziehen. Die Liste zeigt dann genau diese
   Werte, zum Hineinzoomen, Korrigieren oder Löschen. Ein Klick markiert die Stelle darunter.
 - **Korrigieren** ändert den Wert und die Attribute eines Zeitpunkts, der Zeitstempel bleibt.
 - **Löschen** entfernt den ganzen Zeitpunkt. Ist ein Attribut gewählt, verschwindet nur dieses.
 
-Vor jedem Eingriff sichert die App die alten Werte, 30 Tage lang lassen sie sich unter
-**Letzte Eingriffe** zurückholen. Verlauf, Statistik und Energie-Dashboard in Home
-Assistant bleiben unberührt.
+Verlauf, Statistik und Energie-Dashboard in Home Assistant bleiben unberührt.
 
-## Datenbank im Blick
+## Datenpflege
 
-**Status** zeigt Aufbewahrung, Größe, Zuwachs, Anzahl der Measurements, ältesten und neuesten
-Wert. Löscht InfluxDB alte Werte von selbst, steht das dort in Rot. Die Größe darf nur lesen, wer
-Zugriff auf die interne Datenbank hat. Dazu einmal als Admin auf dem Datenbankserver:
+Jeder Auftrag läuft gleich ab: auswählen, **Vorschau** ansehen, bestätigen. Vorher ändert sich
+nichts. Während er läuft, zeichnet die App normal weiter auf. **Abbrechen** stellt alles wieder
+her. Es läuft immer nur ein Auftrag.
+
+| Auftrag | Zweck |
+| --- | --- |
+| Daten übernehmen | Werte aus einer anderen Messreihe, Datenbank (InfluxDB 1.x), CSV-Datei oder der Statistik von Home Assistant |
+| Alte Werte verdichten | Viele Einzelwerte zu Mittelwerten zusammenfassen, einmal oder künftig jede Nacht |
+| Ausreißer suchen | Unmögliche Werte finden und entfernen: zu klein, zu groß, kurze Sprünge, gefallene Zähler |
+| Zeitraum ändern | Alle Werte einer Zeit löschen, auf einen Wert setzen oder umrechnen |
+| Messreihen löschen | Komplett aus der Datenbank entfernen, auch solche, die nicht mehr aufgezeichnet werden |
+
+Das **Protokoll** zeigt jeden Eingriff und nimmt ihn auf Wunsch zurück. Die Sicherungen liegen
+30 Tage im Datenordner der App. Ist der Platz knapp, beginnt der Auftrag nicht oder bricht ab und
+stellt alles wieder her. Beim Löschen von Messreihen lässt sich die Sicherung abwählen, dann gibt
+es kein Zurück.
+
+### Daten übernehmen
+
+- **Nur die Zeit davor** ist der Standard und fasst vorhandene Werte nicht an. Alternativ füllt
+  die App auch Lücken ab 3 Stunden, oder die Quelle ersetzt das Ziel.
+- **Malnehmen mit** gleicht Einheiten an, zum Beispiel 0,001 von Wh nach kWh. Überschneiden sich
+  beide Reihen, vergleicht die App sie und schlägt den Faktor vor.
+- **CSV:** Trennzeichen, Datum und Dezimalkomma werden erkannt. Eine Spalte enthält die Zeit, eine
+  den Wert.
+- **HA-Statistik** hat einen Wert je Stunde, dafür reicht sie oft Jahre zurück.
+- Übernommene Werte tragen das Tag `source` mit `import-…`.
+
+### Alte Werte verdichten
+
+Beispiel: Werte, die älter als ein Jahr sind, auf 5 Minuten zusammenfassen. Oder ein Sensor
+sendet viel zu oft, dann ab einem Tag auf eine Minute.
+
+- Aus Messwerten wird der nach Dauer gewichtete Mittelwert. Kleinster und größter Wert bleiben als
+  `logger_min` und `logger_max` am selben Punkt erhalten. Zähler behalten ihren letzten Stand.
+- Texte und Schalter bleiben unverändert.
+- **Künftig automatisch** macht daraus eine Regel. Sie läuft nachts zwischen 2 und 5 Uhr. Ohne
+  diesen Schalter bleibt es bei dem einen Mal.
+- Nach 30 Tagen ist die Sicherung weg, die Einzelwerte lassen sich dann nicht mehr herstellen.
+
+Der höchste Wert je Tag, auch über verdichtete Zeiten hinweg, zum Beispiel in Grafana:
 
 ```sql
-GRANT READ ON "_internal" TO "benutzer"
+SELECT max("value"), max("logger_max") FROM "sensor.beispiel" WHERE $timeFilter GROUP BY time(1d)
 ```
 
-InfluxDB behält diese Angaben sieben Tage, der Zuwachs ist der Schnitt der letzten Tage.
+## Status und Überwachung
+
+**Status** zeigt oben, ob alles geschrieben wird, und darunter Meldungen mit einem Knopf zur
+passenden Stelle. Es folgen Größe, Zuwachs und Aufbewahrung der Datenbank und die Entitäten, die
+am meisten schreiben. Löscht InfluxDB alte Werte von selbst, steht das dort in Rot. Der Zuwachs
+braucht ein paar Tage, weil die App die Größe einmal am Tag notiert.
+
+**Melden, wenn nichts kommt** meldet eine Entität, die länger als eingestellt nichts mehr
+geschickt hat. Am besten nur bei Entitäten einschalten, die regelmäßig senden.
+
+Für eigene Meldungen gibt es in Home Assistant zwei Entitäten:
+
+- `binary_sensor.influx_logger_problem` ist an, sobald etwas zu melden ist. Attribute:
+  `messages`, `silent_entities` und `held_values`.
+- `sensor.influx_logger_last_write` zeigt den letzten Schreibvorgang, sein Attribut `connected`
+  die Verbindung zur Datenbank. Er wird alle fünf Minuten und bei jedem Wechsel aktualisiert.
+
+```yaml
+alias: Influx Logger meldet ein Problem
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.influx_logger_problem
+    to: "on"
+    for: "00:05:00"
+actions:
+  - action: notify.mobile_app_beispiel
+    data:
+      title: Influx Logger
+      message: "{{ state_attr('binary_sensor.influx_logger_problem', 'messages') | join('\n') }}"
+```
+
+Steht die App selbst still, werden beide Entitäten nicht mehr aktualisiert. Dafür in den
+App-Details **Watchdog** einschalten.
 
 ## Wenn etwas ausfällt
 
@@ -130,10 +228,6 @@ InfluxDB behält diese Angaben sieben Tage, der Zuwachs ist der Schnitt der letz
   auch wenn er gleich geblieben ist. Behält eine Entität trotz Ausfall ihren alten Wert,
   kann die App den Ausfall nicht erkennen.
 
-Der Sensor `sensor.influx_logger_last_write` zeigt den letzten Schreibvorgang, sein
-Attribut `connected` die Verbindung zur Datenbank. Er wird alle fünf Minuten und bei
-jedem Wechsel der Verbindung aktualisiert.
-
 ## Datenformat
 
 Wie bei der InfluxDB-Integration von Home Assistant mit `measurement_attr: entity_id` und
@@ -147,6 +241,8 @@ den `tags_attributes` `friendly_name` und `device_name`:
   - `logger_repeated` bei Wiederholungen
   - `logger_changed_by` mit Automation, Skript oder Benutzer
   - `logger_corrected` nach einer Korrektur
+  - `logger_min` und `logger_max` nach dem Verdichten
+- **Zusätzliches Tag:** `source` bei übernommenen Werten
 
 **Zurück zur Integration von Home Assistant:** Entitäten dort eintragen und die App beenden.
 Mit den Einstellungen oben schreibt sie in dieselben Reihen weiter. Nicht fortgesetzt werden
@@ -154,7 +250,7 @@ Mit den Einstellungen oben schreibt sie in dieselben Reihen weiter. Nicht fortge
 
 ## Direktlink
 
-Jede Entität hat in der App eine feste Adresse, sie steht unten in ihren Einstellungen.
+Jede Entität hat in der App eine feste Adresse, sie steht unten auf ihrer Seite.
 Als Tipp-Aktion einer Dashboard-Karte:
 
 ```yaml
