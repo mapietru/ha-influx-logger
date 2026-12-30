@@ -111,16 +111,7 @@ export function toInput(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export const RANGES = [
-  ["h1", "Letzte Stunde"],
-  ["day", "Heute"],
-  ["yesterday", "Gestern"],
-  ["d7", "Letzte 7 Tage"],
-  ["d30", "Letzte 30 Tage"],
-  ["m12", "Letzte 12 Monate"],
-  ["all", "Alles"],
-  ["custom", "Eigener Zeitraum"],
-];
+export const RANGES = [["h1", "1 h", "Letzte Stunde"], ["day", "Heute", "Seit Mitternacht"], ["d7", "7 T", "Letzte 7 Tage"], ["d30", "30 T", "Letzte 30 Tage"], ["m12", "1 J", "Letzte 12 Monate"], ["all", "Alles", "Vom ersten bis zum letzten Wert"]];
 
 export function range(key, now = new Date()) {
   const y = now.getFullYear(), m = now.getMonth(), d = now.getDate();

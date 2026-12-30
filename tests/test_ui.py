@@ -1,0 +1,507 @@
+"""Clicks through the page on a PC and on a phone, every function once."""
+
+import asyncio
+import json
+import os
+import re
+
+from conftest import wait_for
+import pytest
+import pytest_asyncio
+from test_live_care import DAY, HOUR, NOW, OTHER, SECOND, rows, tags, write
+from test_live_care import connected as connected
+
+playwright = pytest.importorskip("playwright.async_api")
+expect = playwright.expect
+
+CHROMIUM = os.environ.get("CHROMIUM")
+DEVICES = {
+    "pc": {"viewport": {"width": 1440, "height": 900}},
+    "phone": {
+        "viewport": {"width": 390, "height": 844},
+        "is_mobile": True,
+        "has_touch": True,
+        "color_scheme": "dark",
+    },
+}
+
+
+@pytest_asyncio.fixture(scope="module")
+async def browser(connected):
+    async with playwright.async_playwright() as p:
+        browser = await p.chromium.launch(
+            executable_path=CHROMIUM, args=["--no-proxy-server", "--no-sandbox"]
+        )
+        yield browser
+        await browser.close()
+
+
+@pytest_asyncio.fixture(params=DEVICES)
+async def page(browser, app, request):
+    context = await browser.new_context(
+        locale="de-DE", timezone_id="Europe/Berlin", **DEVICES[request.param]
+    )
+    page = await context.new_page()
+    page.set_default_timeout(8000)
+    expect.set_options(timeout=8000)
+    page.device = request.param
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda m: m.type == "error" and errors.append(m.text))
+    await page.goto(f"http://127.0.0.1:{app.port}/")
+    await page.wait_for_selector("#tabs [aria-current]")
+    yield page
+    await context.close()
+    # A refused request is shown to the user and not an error of the page
+    assert [e for e in errors if not re.search("status of (400|502)", e)] == []
+
+
+async def fits(page):
+    """Nothing is wider than the screen and no button is cut off."""
+    assert (
+        await page.evaluate(
+            """() => [...document.querySelectorAll('body *')].filter((node) => {
+                const box = node.getBoundingClientRect();
+                return box.width && box.right > innerWidth + 1 && !node.closest('svg')
+            }).map((node) => node.outerHTML.slice(0, 120))"""
+        )
+        == []
+    )
+    assert (
+        await page.evaluate(
+            """() => [...document.querySelectorAll('.btn, .seg button')]
+                .filter((node) => node.offsetParent
+                    && node.scrollWidth > node.clientWidth + 1)
+                .map((node) => node.textContent)"""
+        )
+        == []
+    )
+
+
+async def area(page, name):
+    await page.click(f"[data-page={name}]")
+
+
+async def entity(page, name, everything=False):
+    await area(page, "list")
+    if page.device == "phone" and await page.locator("#main .back").is_visible():
+        await page.click("#main .back")
+    if everything:
+        await page.click("#filters button:text-is('Alle')")
+    await page.fill("#search", name)
+    await page.click(f".eb:has-text('{name}')")
+    await expect(page.locator("#main h1")).to_have_text(name)
+    await expect(page.locator("#actions")).to_be_visible()
+
+
+async def job(page, title):
+    await area(page, "care")
+    if page.device == "phone" and await page.locator("#main .back").is_visible():
+        await page.click("#main .back")
+    await page.click(f"#side .row:has-text('{title}')")
+    await expect(page.locator("#main h1")).to_have_text(title)
+
+
+async def confirm(page, text):
+    """The bar says what will happen, then it is done."""
+    await expect(page.locator("#jobbar")).to_contain_text(text)
+    await fits(page)
+    await page.click("#job-go")
+    await expect(page.locator("#jobbar")).to_contain_text("Erledigt.", timeout=30000)
+
+
+async def undo(page):
+    await page.click("#jobbar .btn:has-text('Rückgängig')")
+    await expect(page.locator("#toast")).to_contain_text("zurückgenommen", timeout=30000)
+
+
+@pytest_asyncio.fixture(scope="module")
+async def data(app, ha, influx):
+    """A sensor with a month of values, one per hour, and some outliers."""
+    entity_id = "sensor.ui_power"
+    attributes = {
+        "friendly_name": "Pumpe Leistung", "unit_of_measurement": "W",
+        "state_class": "measurement", "voltage": 231.5, "phase": "L1",
+    }  # fmt: skip
+    start = NOW - 30 * DAY * SECOND
+    lines = [
+        f"{tags(entity_id)} value={i % 24 + 100},voltage={230 + i % 3} {start + i * HOUR}"
+        for i in range(30 * 24 - 2)
+    ]
+    lines += [f"{tags(entity_id)} value=9999 {start + 100 * HOUR + SECOND}"]
+    await write(influx, lines)
+    await write(influx, [f"alt.pumpe value={i / 1000} {start - i * HOUR}"
+                         for i in range(1, 200)], OTHER)  # fmt: skip
+    await write(influx, [f"ui.verwaist value={i} {start + i * HOUR}" for i in range(9)])
+    await ha.state(entity_id, 120, **attributes)
+    await app.enable(entity_id)
+    await ha.state("sensor.ui_other", 5, friendly_name="Zweiter Sensor")
+    await ha.state("sensor.ui_mode", "Eco", friendly_name="Pumpe Betrieb",
+                   options=["Eco", "Boost"])  # fmt: skip
+    await app.enable("sensor.ui_mode")
+    await asyncio.sleep(2)
+    return entity_id
+
+
+async def test_list(page, app, data):
+    await expect(page.locator(".ent").first).to_be_visible()
+    await fits(page)
+    await page.fill("#search", "pumpe leistung")
+    await expect(page.locator(".ent")).to_have_count(1)
+    await expect(page.locator(".ent .v")).to_contain_text("120 W")
+    # Attributes only if they are recorded, all of them under "Alle"
+    await page.check("#attributes")
+    await page.click("#filters button:text-is('Alle')")
+    await expect(page.locator(".at")).to_have_count(2)
+    tick = page.locator(".at .switch[aria-label^=voltage]")
+    await tick.click()
+    await expect(tick).to_have_attribute("aria-checked", "true")
+    await page.click("#filters button:text-is('Aufgezeichnet')")
+    await expect(page.locator(".at")).to_have_count(1)
+    await tick.click()
+    await expect(page.locator(".at")).to_have_count(0)
+    await page.uncheck("#attributes")
+    # Groups, remembered by the device
+    await page.fill("#search", "")
+    await page.click("#fold button")
+    await expect(page.locator(".ent")).to_have_count(0)
+    await page.reload()
+    await expect(page.locator(".group").first).to_have_attribute("aria-expanded", "false")
+    await page.click("#fold button")
+    await page.select_option("#group", "")
+    await expect(page.locator(".group")).to_have_count(0)
+    # Switching on opens the entity
+    await page.click("#filters button:text-is('Alle')")
+    await page.fill("#search", "zweiter")
+    switch = page.locator(".ent .switch")
+    if await switch.get_attribute("aria-checked") == "true":
+        await switch.click()
+        await expect(switch).to_have_attribute("aria-checked", "false")
+    await switch.click()
+    await expect(page.locator("#main h1")).to_have_text("Zweiter Sensor")
+    await expect(page.locator("#main .value").first).to_contain_text("5")
+    await page.locator("#main .eh .switch").click()
+    await expect(page.locator(".sum")).to_have_text("Wird nicht aufgezeichnet.")
+
+
+async def test_history(page, influx, data):
+    before = await rows(influx, data)
+    await entity(page, "Pumpe Leistung")
+    await fits(page)
+    await page.click("#main .seg button:text-is('Alles')")
+    await expect(page.locator(".ends")).to_contain_text("Max 9.999 W")
+    await page.select_option("#field", "voltage")
+    await expect(page.locator(".ends")).to_contain_text("Max 232")
+    await page.select_option("#field", "")
+    await expect(page.locator(".ends")).to_contain_text("Max 9.999 W")
+    # Mark a part of the chart
+    plot = page.locator(".plot")
+    box = await plot.bounding_box()
+    y = box["y"] + 60
+    await page.mouse.move(box["x"] + box["width"] * 0.4, y)
+    await expect(page.locator(".tip")).to_be_visible()
+    await page.mouse.down()
+    await page.mouse.move(box["x"] + box["width"] * 0.45, y)
+    await page.mouse.move(box["x"] + box["width"] * 0.5, y)
+    await page.mouse.up()
+    await expect(page.locator("#actions")).to_contain_text("markiert")
+    await fits(page)
+    await page.click("#actions button:text-is('Hineinzoomen')")
+    await expect(page.locator("#actions")).to_contain_text("Fester Zeitraum")
+    first = await page.input_value("#range-from")
+    await page.click("#page-back")
+    await expect(page.locator("#range-from")).not_to_have_value(first)
+    # Correct one value, delete it, and take both back
+    await page.locator(".value .btn").first.click()
+    await fits(page)
+    await page.fill("#correct-0", "42,5")
+    await page.press("#correct-0", "Enter")
+    await expect(page.locator(".value").first).to_contain_text("42,5 W")
+    await page.locator(".value input").first.check()
+    await expect(page.locator(".dot.hit")).to_have_count(1)
+    await page.click("#actions button:text-is('Löschen')")
+    await expect(page.locator("#actions")).to_contain_text("1 Wert aus InfluxDB löschen?")
+    await page.click("#actions .danger")
+    await expect(page.locator("#toast")).to_contain_text("1 Wert gelöscht")
+    for left in (1, 0):
+        await page.locator(".inspector .log button").first.click()
+        await expect(page.locator("#toast")).to_contain_text("zurückgenommen")
+        await expect(page.locator(".inspector .log")).to_have_count(left)
+    old = [r for r in await rows(influx, data) if r[0] < NOW - DAY * SECOND]
+    assert old == [r for r in before if r[0] < NOW - DAY * SECOND]
+
+
+async def test_rules(page, app, data):
+    await entity(page, "Pumpe Leistung")
+
+    async def saved(**expected):
+        async def same():
+            found = (await app.get(f"entities/{data}"))["rules"]
+            found.pop("attributes", None)
+            return found == expected
+
+        await wait_for(same)
+
+    await page.select_option("#rule-repeat_min", "60")
+    await expect(page.locator(".rule.own")).to_have_count(1)
+    await expect(page.locator(".sum")).to_contain_text(
+        "wiederholt gleiche Werte nach 1 h"
+    )
+    await saved(repeat_min=60)
+    # A value that is not in the list
+    await page.select_option("#rule-max_value", "other")
+    await page.fill("#rule-max_value", "5000,5")
+    await page.press("#rule-max_value", "Tab")
+    await saved(repeat_min=60, max_value=5000.5)
+    await expect(page.locator("#rule-max_value")).to_have_value("5000.5")
+    await page.select_option("#rule-zero", "true")
+    await saved(repeat_min=60, max_value=5000.5, zero=True)
+    # The defaults list it, and lead back
+    await area(page, "settings")
+    await page.click(".row:has-text('Pumpe Leistung')")
+    await expect(page.locator("#main h1")).to_have_text("Pumpe Leistung")
+    await page.click("button:text-is('Alles auf Vorgabe')")
+    await saved()
+
+
+async def test_numbers_for_texts(page, app, data):
+    await entity(page, "Pumpe Betrieb")
+    await page.fill("#number-name", "Leise")
+    await page.fill("#number-value", "7")
+    await page.click(".add button")
+    await fits(page)
+    await page.click("button:text-is('Zahlen speichern')")
+
+    async def saved():
+        return (await app.get("entities/sensor.ui_mode"))["numbers"].get("Leise") == 7
+
+    await wait_for(saved)
+
+
+async def test_defaults(page, app, influx):
+    await area(page, "settings")
+    await page.select_option("#rule-silent_h", "24")
+
+    async def saved():
+        return (await app.get("settings"))["defaults"].get("silent_h") == 24
+
+    await wait_for(saved)
+    await fits(page)
+    await page.select_option("#rule-silent_h", "0")
+    await page.click("button:text-is('Prüfen und speichern')")
+    await expect(page.locator(".result").first).to_contain_text("Gespeichert")
+    await page.fill("#db-password", "falsch")
+    await page.click("button:text-is('Prüfen und speichern')")
+    await expect(page.locator(".result").first).to_contain_text("Nicht gespeichert")
+    await page.fill("#enable-list", "- sensor.ui_power\n- sensor.gibt_es_nicht")
+    await page.click("button:text-is('Einschalten')")
+    await expect(page.locator(".result").last).to_contain_text("sensor.gibt_es_nicht")
+
+
+async def test_status(page, data):
+    await area(page, "status")
+    await expect(page.locator(".hours")).to_be_visible()
+    await expect(page.locator("#main")).to_contain_text("Aufbewahrung")
+    await expect(page.locator("#main")).to_contain_text("ohne Aufzeichnung")
+    await fits(page)
+    await page.click("button:text-is('Aufräumen')")
+    await expect(page.locator("#main h1")).to_have_text("Messreihen löschen")
+    await area(page, "status")
+    await page.locator(".hb").first.click()
+    await expect(page.locator(".sum")).to_be_visible()
+
+
+async def test_import_from_database(page, influx, data):
+    before = await rows(influx, data)
+    await job(page, "Daten übernehmen")
+    await page.click("#main .seg button:text-is('Datenbank')")
+    await page.click("button:text-is('Datenbanken lesen')")
+    await page.select_option("#job-database", OTHER)
+    await page.fill("#job-measurement", "alt.pumpe")
+    await page.press("#job-measurement", "Tab")
+    await page.select_option("#job-entity", data)
+    await page.fill("#job-factor", "1000")
+    await page.press("#job-factor", "Tab")
+    await confirm(page, "199 Werte kommen dazu.")
+    assert len(await rows(influx, data)) == len(before) + 199
+    # The log on the left shows it as well
+    if page.device == "pc":
+        await expect(page.locator("#side .log").first).to_contain_text("199 Werte")
+    await undo(page)
+    assert len(await rows(influx, data)) == len(before)
+
+
+async def test_import_from_csv(page, influx, data, tmp_path):
+    file = tmp_path / "alt.csv"
+    file.write_text(
+        "Zeit;Fühler;Wert\n"
+        + "\n".join(
+            f"0{day}.03.2024 12:00;{name};{day},5"
+            for day in range(1, 8)
+            for name in ("a", "b")
+        )
+    )
+    # From the page of the entity, so the target is known
+    await entity(page, "Pumpe Leistung")
+    await page.click(".inspector .row:has-text('Daten übernehmen')")
+    await expect(page.locator("#job-entity")).to_have_value(data)
+    await page.click("#main .seg button:text-is('CSV')")
+    await page.set_input_files("#job-file", file)
+    await expect(page.locator("#job-time")).to_have_value("0")
+    await expect(page.locator("#job-valuecolumn")).to_have_value("2")
+    if await page.locator("#job-only").count():
+        await page.select_option("#job-only", "a")
+    await confirm(page, "kommen dazu.")
+    await undo(page)
+
+
+async def test_import_from_statistics(page, data):
+    await job(page, "Daten übernehmen")
+    await page.click("#main .seg button:text-is('HA-Statistik')")
+    await page.select_option("#job-entity", "sensor.ui_mode")
+    await expect(page.locator("#main .note")).to_contain_text("Langzeitstatistik")
+    await expect(page.locator("#job-go")).to_be_disabled()
+
+
+async def test_condense(page, app, influx, data):
+    before = await rows(influx, data)
+    await job(page, "Alte Werte verdichten")
+    await page.select_option("#job-entity", data)
+    await page.select_option("#job-days", "7")
+    await expect(page.locator("#jobbar")).to_contain_text("Es gibt nichts zu verdichten")
+    await page.select_option("#job-seconds", "3600")
+    await page.locator("#main .switch").click()
+    await confirm(page, "Aus ")
+    await expect(page.locator("#main")).to_contain_text("Läuft schon automatisch")
+    assert (await app.get("condense"))[0]["id"] == data
+    await undo(page)
+    old = [r for r in await rows(influx, data) if r[0] < NOW - DAY * SECOND]
+    assert old == [r for r in before if r[0] < NOW - DAY * SECOND]
+    await page.click("#main button:text-is('Beenden')")
+    await expect(page.locator("#main")).not_to_contain_text("Läuft schon automatisch")
+    assert await app.get("condense") == []
+
+
+async def test_outliers(page, influx, data):
+    before = await rows(influx, data)
+    await job(page, "Ausreißer suchen")
+    await page.select_option("#job-entity", data)
+    await page.select_option("#job-days", "0")
+    await page.fill("#job-high", "1000")
+    await page.press("#job-high", "Tab")
+    await expect(page.locator(".dot.hit")).to_have_count(1)
+    await confirm(page, "1 Wert wird gelöscht.")
+    assert len(await rows(influx, data)) == len(before) - 1
+    await undo(page)
+    assert len(await rows(influx, data)) == len(before)
+
+
+async def test_change(page, influx, data):
+    before = await rows(influx, data)
+    await entity(page, "Pumpe Leistung")
+    await page.click("#main .seg button:text-is('7 T')")
+    await expect(page.locator(".ends")).to_contain_text("Max 123 W")
+    await page.click(".inspector .row:has-text('Zeitraum ändern')")
+    await expect(page.locator("#main h1")).to_have_text("Zeitraum ändern")
+    await page.click("#main .seg button:text-is('Umrechnen')")
+    await expect(page.locator("#job-go")).to_be_disabled()
+    await page.fill("#job-factor", "0,5")
+    await page.press("#job-factor", "Tab")
+    await confirm(page, "werden geändert.")
+    assert await rows(influx, data) != before
+    await undo(page)
+    await page.click("#main .seg button:text-is('Setzen auf')")
+    await expect(page.locator("#main .none")).to_contain_text("neuen Wert")
+    await page.click("#main .seg button:text-is('Löschen')")
+    await expect(page.locator("#job-go")).to_have_text("Löschen")
+    old = [r for r in await rows(influx, data) if r[0] < NOW - DAY * SECOND]
+    assert old == [r for r in before if r[0] < NOW - DAY * SECOND]
+
+
+async def test_drop(page, app, data):
+    await job(page, "Messreihen löschen")
+    line = page.locator("#main label:has-text('ui.verwaist')")
+    await line.locator("input").check()
+    await confirm(page, "1 Messreihe mit 9 Werten verschwindet.")
+    assert "ui.verwaist" not in {m["name"] for m in await app.get("measurements")}
+    await undo(page)
+    assert "ui.verwaist" in {m["name"] for m in await app.get("measurements")}
+
+
+async def test_held_values(page, app, ha):
+    entity_id = f"sensor.ui_counter_{page.device}"
+    counter = {"state_class": "total_increasing", "friendly_name": "Zähler Haus"}
+    await ha.state(entity_id, 500, **counter)
+    await app.enable(entity_id)
+    for value in (501, 0, 502):
+        await ha.state(entity_id, value, **counter)
+    await asyncio.sleep(1)
+    await job(page, "Zurückgehaltene Werte")
+    line = page.locator("#main .row:has-text('Zähler Haus: 0')").first
+    await expect(line).to_contain_text("davor 501, danach 502")
+    await fits(page)
+    count = len(await app.get("held"))
+    await line.locator("button:text-is('Verwerfen')").click()
+
+    async def decided():
+        return len(await app.get("held")) == count - 1
+
+    await wait_for(decided)
+
+
+async def test_running_job_and_problem(page, app, influx, ha):
+    """Progress, cancel, and what the page says when the database is away."""
+    entity_id = f"sensor.ui_long_{page.device}"
+    await ha.state(entity_id, 1, friendly_name="Lange Reihe", unit_of_measurement="W")
+    await app.enable(entity_id)
+    start = NOW - 60 * DAY * SECOND
+    count = 200_000
+    await write(influx, [f"{tags(entity_id)} value={i % 97} {start + i * 20 * SECOND}"
+                         for i in range(count)])  # fmt: skip
+    await job(page, "Alte Werte verdichten")
+    await page.select_option("#job-entity", entity_id)
+    await page.select_option("#job-days", "7")
+    await expect(page.locator("#job-go")).to_be_enabled()
+    await page.click("#job-go")
+    await expect(page.locator("#jobbar progress")).to_be_visible()
+    await page.click("#jobbar button:text-is('Abbrechen')")
+    await expect(page.locator("#jobbar")).to_contain_text("wie vorher", timeout=30000)
+    assert len(await rows(influx, entity_id)) >= count
+    await app.influx.unplug()
+    try:
+        await ha.state(entity_id, 2, friendly_name="Lange Reihe", unit_of_measurement="W")
+        await area(page, "status")
+        await expect(page.locator("#main h1")).to_have_text(
+            "InfluxDB ist nicht erreichbar", timeout=20000
+        )
+        await fits(page)
+    finally:
+        await app.influx.plug()
+    await expect(page.locator("#main h1")).to_have_text(
+        re.compile("Alles wird geschrieben|Label|Auftrag|meldet"), timeout=40000
+    )
+
+
+async def test_direct_link(browser, app, data):
+    """Inside of Home Assistant the address chooses the entity."""
+    page = await browser.new_page()
+    await page.route(
+        f"http://127.0.0.1:{app.port}/frame",
+        lambda route: route.fulfill(
+            content_type="text/html",
+            body='<iframe src="/" style="width:1200px;height:800px"></iframe><script>'
+            "addEventListener('message', (e) => { if (e.data.type.endsWith("
+            "'subscribe-properties')) e.source.postMessage({type:"
+            "'home-assistant/properties', narrow: true, route: {path: '/"
+            + data
+            + "'}}, '*'); else document.title = JSON.stringify(e.data) })</script>",
+        ),
+    )
+    await page.goto(f"http://127.0.0.1:{app.port}/frame")
+    frame = page.frame_locator("iframe")
+    await expect(frame.locator("#main h1")).to_have_text("Pumpe Leistung")
+    await expect(frame.locator("#menu")).to_be_visible()
+    await frame.locator("button:text-is('Verlauf in Home Assistant')").click()
+    await expect(page).to_have_title(re.compile("navigate"))
+    assert json.loads(await page.title())["path"] == f"/history?entity_id={data}"
+    await page.close()

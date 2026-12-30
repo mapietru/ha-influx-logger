@@ -1009,11 +1009,13 @@ class Service:
 
     def activity(self) -> dict[str, Any]:
         """What was written in the last hours and by whom."""
+        yesterday, writers = self.stats.writers()
         return {
             "hours": self.stats.hours(),
+            "yesterday": yesterday,
             "writers": [
                 {"id": key, "name": self._name(key), "count": count}
-                for key, count in self.stats.writers()[:10]
+                for key, count in writers[:10]
             ],
             **self.stats.sizes(),
         }
@@ -1101,6 +1103,8 @@ class Service:
                     "device_class": attributes.get("device_class"),
                     "on": bool(record.get("on")),
                     "renamed": bool(record.get("renamed_from")),
+                    # Attributes are chosen for nearly every entity, that says nothing
+                    "own": sorted(record.get("rules", {}).keys() - {"attributes"}),
                     **self._place(entity_id),
                     "recent": record.get("since", 0)
                     if record.get("on") and record.get("since", 0) > limit
@@ -1157,6 +1161,7 @@ class Service:
             "state_class": attributes.get("state_class"),
             "counter": is_counter(attributes, self.settings.rules(entity_id)),
             "condense": record.get("condense"),
+            "count": self.stats.counted(entity_id),
             "reported": state.get("last_reported") if state else None,
             "last_change": str(logger.last_change_ts)
             if logger and logger.last_change_ts

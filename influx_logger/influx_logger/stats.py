@@ -68,12 +68,23 @@ class Stats:
             for hour in range(now - 23 * 3600, now + 1, 3600)
         ]
 
-    def writers(self) -> list[tuple[str, int]]:
-        """Entities by values of the last complete day, or of today."""
+    def writers(self) -> tuple[bool, list[tuple[str, int]]]:
+        """Entities by values of yesterday, on the first day of today."""
         today = time.strftime("%Y-%m-%d")
         yesterday = datetime.fromtimestamp(time.time() - 86_400).strftime("%Y-%m-%d")
-        chosen = self._entities.get(yesterday) or self._entities.get(today, {})
-        return sorted(chosen.items(), key=lambda x: (-x[1], x[0]))
+        before = self._entities.get(yesterday)
+        chosen = before or self._entities.get(today, {})
+        return bool(before), sorted(chosen.items(), key=lambda x: (-x[1], x[0]))
+
+    def counted(self, entity_id: str) -> dict[str, int | None]:
+        """Values of an entity today and yesterday, None: not counted yet."""
+        today = time.strftime("%Y-%m-%d")
+        yesterday = datetime.fromtimestamp(time.time() - 86_400).strftime("%Y-%m-%d")
+        before = self._entities.get(yesterday)
+        return {
+            "today": self._entities.get(today, {}).get(entity_id, 0),
+            "yesterday": None if before is None else before.get(entity_id, 0),
+        }
 
     def sizes(self) -> dict[str, Any]:
         """Course of the size and growth per day."""

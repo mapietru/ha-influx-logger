@@ -1,0 +1,486 @@
+// Care of stored values. Every job: choose, preview, one bar that says what
+// will happen, undo in the log.
+
+import { bars, chart } from "./chart.js";
+import { go, renderPage } from "./app.js";
+import { journalRow, loadValues } from "./entity.js";
+import { loadEntities } from "./list.js";
+import { $, state } from "./state.js";
+import { amount, amountOf, block, button, choice, encoded, german, headline, icon, note, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
+import { api, el, formatNumber, formatTime, formatValue, nsToMs, parseNumber, toInput } from "./util.js";
+
+const DAY = 86400000;
+const isNumber = (e) => Boolean(e.unit) || (e.state !== "" && Number.isFinite(Number(e.state)));
+const nameOf = (id) => state.entities.find((e) => e.id === id)?.name ?? id;
+const byMeasurement = (name) => state.measurements?.find((m) => m.name === name)?.entity ?? state.entities.find((e) => e.id === name)?.id;
+
+export function ageText(days) {
+  if (days % 365 === 0) return days === 365 ? "ab 1 Jahr" : `ab ${days / 365} Jahren`;
+  return days === 1 ? "ab 1 Tag" : `ab ${days} Tagen`;
+}
+
+// --- fields of the forms ------------------------------------------------------
+
+const entityOptions = (filter = () => true) => state.entities.filter((e) => e.on && filter(e)).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name]);
+
+function pickEntity(f, title, options, extra = "") {
+  // An entity that is not recorded can be opened from its page as well
+  const known = !f.entity || options.some(([id]) => id === f.entity) ? options : [[f.entity, nameOf(f.entity)], ...options];
+  return row(title, f.entity || extra, choice(known, f.entity, (entity) => change({ entity, field: "", points: null }), { id: "job-entity" }), { label: "job-entity" });
+}
+
+function numberRow(f, key, title, sub, placeholder = "") {
+  const id = `job-${key}`;
+  const input = textInput(german(f[key]), placeholder, { id, inputmode: "decimal" });
+  input.addEventListener("change", run(() => change({ [key]: parseNumber(input.value), points: null })));
+  return row(title, sub, input, { label: id });
+}
+
+// A long list of names to choose from while typing
+function nameRow(f, key, title, sub, names) {
+  const id = `job-${key}`;
+  const input = textInput(f[key], names ? "Name wählen oder tippen" : "wird geladen", { id, list: `${id}-list`, class: "long" });
+  input.addEventListener("change", run(() => change({ [key]: input.value.trim(), ...(key === "measurement" && { sourceField: "", fields: null }) })));
+  return [row(title, sub, input, { label: id, cls: "wide" }), el("datalist", { id: `${id}-list` }, (names ?? []).map((name) => el("option", { value: name })))];
+}
+
+const switchRow = (f, key, title, sub) => row(title, sub, toggleSwitch(Boolean(f[key]), title, () => change({ [key]: !f[key] })));
+
+const legendChart = (p, extra = {}) => p.charts?.length && chart({
+  series: p.charts.map((c) => ({ ...c, step: true })), from: p.from, to: p.to, name: "Vorschau", ...extra,
+});
+const noChart = () => el("p", { class: "none" }, "Für diese Auswahl gibt es keine Kurve.");
+
+// --- the jobs -------------------------------------------------------------------
+
+const AGES = [1, 7, 30, 90, 180, 365, 730, 1095];
+
+export const JOBS = {
+  import: {
+    icon: "database-import-outline", title: "Daten übernehmen", text: "Aus einer anderen Messreihe, Datenbank, CSV-Datei oder der HA-Statistik", go: "Übernehmen",
+    start: () => ({ entity: "", source: "own", mode: "before", factor: 1, offset: 0, database: "", measurement: "", sourceField: "", server: false, url: "", username: "", password: "" }),
+    form(f) {
+      const other = f.source === "db";
+      const connection = () => ({ database: f.database, ...(f.server && { url: f.url, username: f.username, password: f.password }) });
+      if (f.source === "own" || (other && f.database)) loadNames(f, other ? connection() : { database: state.settings.connection.database });
+      const text = (key, title, extra = {}) => {
+        const input = textInput(f[key], "", { id: `job-${key}`, ...extra });
+        // Only read when connecting, a password stays in this page
+        input.addEventListener("input", () => { f[key] = input.value; });
+        return row(title, "", input, { label: `job-${key}`, cls: "wide" });
+      };
+      return [
+        el("div", { class: "row wide" }, segments([["own", "Messreihe", "Eine andere Messreihe in dieser Datenbank, zum Beispiel nach einer Umbenennung"], ["db", "Datenbank"], ["csv", "CSV"], ["statistics", "HA-Statistik"]], f.source, (source) => change({ source, database: "", measurement: "", names: null, fields: null, databases: null, mode: f.mode }), "Quelle")),
+        other ? [
+          switchRow(f, "server", "Anderer Server", "Sonst der gleiche wie unter Vorgaben"),
+          f.server ? [text("url", "Adresse", { placeholder: "http://192.168.1.10:8086", inputmode: "url" }), text("username", "Benutzer"), text("password", "Passwort", { type: "password", autocomplete: "new-password" })] : null,
+          f.databases ? row("Datenbank", "", choice([["", "Bitte wählen"], ...f.databases.map((x) => [x, x])], f.database, (database) => change({ database, measurement: "", names: null, fields: null }), { id: "job-database" }), { label: "job-database" })
+            : row("Datenbank", "", button("Datenbanken lesen", async () => {
+              const { databases } = await api("explore", "POST", { connection: f.server ? { url: f.url, username: f.username, password: f.password } : {} });
+              if (!databases.length) throw new Error("Der Benutzer sieht dort keine Datenbank.");
+              await change({ databases });
+            }, "main")),
+        ] : null,
+        f.source === "own" || (other && f.database) ? [
+          nameRow(f, "measurement", "Quelle", "Name in InfluxDB", f.names),
+          f.fields?.length > 1 ? row("Feld", "Aus welchem Feld der Wert kommt", choice([["", "automatisch"], ...f.fields.map((x) => [x, x])], f.sourceField, (sourceField) => change({ sourceField }), { id: "job-field" }), { label: "job-field" }) : null,
+        ] : null,
+        f.source === "csv" ? csvRows(f) : null,
+        f.source === "statistics" ? statisticRows(f) : null,
+        pickEntity(f, "Ziel", [["", "Bitte wählen"], ...entityOptions()], "Entität, deren Verlauf ergänzt wird"),
+        row("Was gilt, wo beide Werte haben", "", choice([["before", "Nur die Zeit davor"], ["gaps", "Davor, danach und Lücken ab 3 h"], ["replace", "Quelle ersetzt Ziel"]], f.mode, (mode) => change({ mode }), { id: "job-mode" }), { label: "job-mode" }),
+        numberRow(f, "factor", "Malnehmen mit", "Zum Beispiel 0,001 von Wh nach kWh"),
+        numberRow(f, "offset", "Danach dazuzählen", "Sonst 0"),
+        f.source === "own" || other ? switchRow(f, "attributes", "Attribute mitnehmen", "Auch die anderen Felder der Quelle") : null,
+      ];
+    },
+    body(f) {
+      if (!f.entity) return "Bitte das Ziel wählen.";
+      const base = { entity: f.entity, mode: f.mode, factor: f.factor ?? 1, offset: f.offset ?? 0 };
+      if (f.source === "csv") {
+        if (!f.upload) return "Bitte eine Datei wählen.";
+        return { ...base, source: "csv", upload: f.upload, zone: Intl.DateTimeFormat().resolvedOptions().timeZone, time: f.time, value: f.value, only: f.only };
+      }
+      if (f.source === "statistics") return { ...base, source: "statistics", statistic: f.statistic || f.entity };
+      if (f.source === "db" && !f.database) return "Bitte die Datenbank der Quelle wählen.";
+      if (!f.measurement) return "Bitte die Quelle wählen.";
+      return {
+        ...base, source: "influx", measurement: f.measurement, field: f.sourceField, attributes: Boolean(f.attributes),
+        connection: f.source === "db" ? { database: f.database, ...(f.server && { url: f.url, username: f.username, password: f.password }) } : {},
+      };
+    },
+    preview: (f, p) => [
+      legendChart(p) || noChart(),
+      p.checks.map((c) => row(c.text, c.detail, icon(c.ok === false ? "alert-circle-outline" : c.ok ? "check-circle-outline" : "alert-circle-outline"), { cls: c.ok === false ? "bad" : c.ok ? "good" : "" })),
+      p.factor_hint ? note(p.factor_hint === 1 ? "Ohne Faktor passen beide zusammen." : `Mit dem Faktor ${german(p.factor_hint)} passen beide zusammen.`, button("Einsetzen", () => change({ factor: p.factor_hint }), "main")) : null,
+    ],
+    effect(f, p) {
+      if (f.source === "csv" && p.names?.length > 1 && !f.only) return { text: "In der Datei stehen mehrere Reihen. Bitte links eine wählen." };
+      if (!p.count) return { text: f.mode === "before" ? "Die Quelle hat keine Werte aus der Zeit vor dem Ziel." : "Es gibt nichts zu übernehmen." };
+      return { ok: true, text: [el("b", {}, `${amount(p.count)} ${p.count === 1 ? "kommt" : "kommen"} dazu. `), p.replaced ? `${amount(p.replaced)} im Ziel werden ersetzt.` : "Vorhandene Werte bleiben, wie sie sind."] };
+    },
+  },
+  condense: {
+    icon: "arrow-collapse-vertical", title: "Alte Werte verdichten", text: "Viele Einzelwerte zu Mittelwerten zusammenfassen", go: "Verdichten",
+    start: () => ({ entity: "", days: 365, seconds: 300, rule: false }),
+    form: (f) => [
+      pickEntity(f, "Entität", [["", "Alle aufgezeichneten Zahlen"], ...entityOptions(isNumber)]),
+      row("Werte", "Neuere bleiben unverändert", choice([...new Set([...AGES, f.days])].sort((a, b) => a - b).map((days) => [String(days), ageText(days)]), String(f.days), (days) => change({ days: Number(days) }), { id: "job-days" }), { label: "job-days" }),
+      row("Zusammenfassen auf", "Mittelwert nach Zeit, dazu logger_min und logger_max. Zähler behalten ihren Stand.", choice([["60", "1 min"], ["300", "5 min"], ["900", "15 min"], ["3600", "1 h"]], String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" }),
+      switchRow(f, "rule", "Künftig automatisch", "Jede Nacht für Werte, die so alt geworden sind"),
+      state.condensed.length ? [el("h3", {}, "Läuft schon automatisch"), state.condensed.map((r) => row(nameOf(r.id), `${ageText(r.days)} auf ${r.seconds / 60} min`, button("Beenden", async () => {
+        await api("condense/stop", "POST", { id: r.id });
+        state.condensed = await api("condense");
+        renderPage();
+      })))] : null,
+    ],
+    body: (f) => ({ entity: f.entity, days: f.days, seconds: f.seconds, rule: f.rule }),
+    preview: (f, p) => [
+      p.charts.length ? [el("h3", {}, `Beispiel: ${nameOf(p.example)}`), legendChart(p)] : el("p", { class: "none" }, p.before ? "Diese Werte sind schon so dicht oder dünner." : "So alte Werte gibt es noch nicht."),
+      p.before ? bars([{ name: "vorher", count: p.before }, { name: "danach", count: p.after }]) : null,
+      p.affected.length > 1 ? [el("h3", {}, "Am meisten"), p.affected.slice(0, 8).map((x) => row(nameOf(x.id), "", value(`${formatNumber(x.before)} → ${formatNumber(x.after)}`)))] : null,
+    ],
+    effect(f, p) {
+      const less = p.before > p.after;
+      if (!less && !f.rule) return { text: "Es gibt nichts zu verdichten." };
+      return { ok: true, go: less ? "Verdichten" : "Einrichten", text: [less ? el("b", {}, `Aus ${formatNumber(p.before)} Werten werden ${formatNumber(p.after)}. `) : "Jetzt gibt es nichts zu verdichten. ", less ? "Eine Sicherung bleibt 30 Tage. " : "", f.rule ? "Danach läuft es nachts von selbst." : ""] };
+    },
+  },
+  outliers: {
+    icon: "chart-scatter-plot", title: "Ausreißer suchen", text: "Unmögliche Werte finden und entfernen", go: "Entfernen",
+    start: () => ({ entity: "", days: 30, low: null, high: null, jump: null }),
+    form: (f) => [
+      pickEntity(f, "Entität", [["", "Bitte wählen"], ...entityOptions(isNumber)]),
+      row("Zeitraum", "", choice([["1", "Letzter Tag"], ["30", "Letzte 30 Tage"], ["365", "Letzte 12 Monate"], ["0", "Alles"]], String(f.days), (days) => change({ days: Number(days), points: null }), { id: "job-days" }), { label: "job-days" }),
+      numberRow(f, "low", "Kleinster möglicher Wert", "Alles darunter ist ein Ausreißer", "ohne Grenze"),
+      numberRow(f, "high", "Größter möglicher Wert", "Alles darüber ist ein Ausreißer", "ohne Grenze"),
+      numberRow(f, "jump", "Größter möglicher Sprung", "Findet Spitzen, die innerhalb von 10 min zurückkommen", "nicht prüfen"),
+    ],
+    body: (f) => (f.entity ? { entity: f.entity, from: f.days ? Date.now() - f.days * DAY : 0, low: f.low, high: f.high, jump: f.jump } : "Bitte eine Entität wählen."),
+    // What was found and not unticked
+    chosen: (f, p) => p.points.filter((x) => !f.spared?.has(x.time)),
+    preview(f, p) {
+      const entity = state.entities.find((e) => e.id === f.entity) ?? {}, chosen = this.chosen(f, p);
+      const show = (x) => (x === null ? "–" : formatValue({ unit: entity.unit, kind: "number" }, x));
+      return [
+        legendChart(p, { marks: chosen.slice(0, 300).map((x) => [nsToMs(x.time), x.value]), unit: entity.unit }) || noChart(),
+        el("p", { class: "hint" }, `${amount(p.total)}, von ${show(p.min)} bis ${show(p.max)}.${p.more ? " Mehr als 1.000 Treffer, gezeigt sind die ersten." : ""}`),
+        p.points.slice(0, 200).map((x) => el("label", { class: "row" },
+          el("input", { type: "checkbox", checked: !f.spared?.has(x.time), onchange: (event) => { f.spared ??= new Set(); if (event.target.checked) f.spared.delete(x.time); else f.spared.add(x.time); renderPage(); } }),
+          el("span", { class: "tx" }, el("b", {}, show(x.value)), el("span", {}, formatTime(nsToMs(x.time)))), el("span", { class: "r" }, x.before === null ? "" : `davor ${show(x.before)}`))),
+      ];
+    },
+    effect(f, p) {
+      const n = this.chosen(f, p).length;
+      if (f.low === null && f.high === null && f.jump === null) return { text: "Trage mindestens eine Grenze ein." };
+      return n ? { ok: true, text: [el("b", {}, `${amount(n)} ${n === 1 ? "wird" : "werden"} gelöscht. `), "Alle anderen bleiben."] } : { text: "Keine Ausreißer mit diesen Grenzen." };
+    },
+    order: (f, p) => ({ entity: f.entity, points: JOBS.outliers.chosen(f, p).map(({ time, tags }) => ({ time, tags })) }),
+  },
+  change: {
+    icon: "pencil-outline", title: "Zeitraum ändern", text: "Alle Werte einer Zeit löschen, setzen oder umrechnen", go: "Ändern",
+    start: () => ({ entity: "", from: Date.now() - 3600000, to: Date.now(), action: "delete", value: "", factor: 1, offset: 0, field: "" }),
+    form(f) {
+      if (f.entity && !f.fields) loadFields(f);
+      const time = (key, title) => {
+        const input = el("input", { id: `job-${key}`, type: "datetime-local", step: "1", value: toInput(new Date(f[key])) + `:${String(new Date(f[key]).getSeconds()).padStart(2, "0")}` });
+        input.addEventListener("change", run(() => {
+          const at = new Date(input.value).getTime();
+          return Number.isNaN(at) ? null : change({ [key]: key === "to" ? at + 999 : at });
+        }));
+        return row(title, "", input, { label: `job-${key}` });
+      };
+      const text = textInput(f.value, "neuer Wert", { id: "job-value" });
+      text.addEventListener("change", run(() => change({ value: text.value })));
+      return [
+        pickEntity({ ...f, fields: null }, "Entität", [["", "Bitte wählen"], ...entityOptions()]),
+        f.fields?.length ? row("Wert oder Attribut", "", choice([["", "Wert"], ...f.fields.map((x) => [x, x])], f.field, (field) => change({ field }), { id: "job-field" }), { label: "job-field" }) : null,
+        time("from", "Von"), time("to", "Bis"),
+        el("div", { class: "row wide" }, segments([["delete", "Löschen"], ["set", "Setzen auf"], ["scale", "Umrechnen"]], f.action, (action) => change({ action }), "Was tun")),
+        f.action === "set" ? row("Neuer Wert", "Für alle Werte dieser Zeit", text, { label: "job-value" }) : null,
+        f.action === "scale" ? [numberRow(f, "factor", "Malnehmen mit", ""), numberRow(f, "offset", "Danach dazuzählen", "")] : null,
+      ];
+    },
+    body(f) {
+      if (!f.entity) return "Bitte eine Entität wählen.";
+      if (f.from > f.to) return "„Von“ liegt nach „Bis“.";
+      if (f.action === "set" && !f.value.trim()) return "Bitte den neuen Wert eingeben.";
+      return { entity: f.entity, field: f.field, from: Math.floor(f.from), to: Math.floor(f.to), action: f.action, value: f.value, factor: f.factor ?? 1, offset: f.offset ?? 0 };
+    },
+    preview: (f, p) => legendChart(p, { brush: { mark: [f.from, f.to], start: () => {}, change: (mark) => (mark ? change({ from: Math.floor(mark[0]), to: Math.ceil(mark[1]) }) : renderPage()) } }) || noChart(),
+    effect(f, p) {
+      if (!p.count) return { text: "In dieser Zeit gibt es keine Werte." };
+      if (f.action === "scale" && (f.factor ?? 1) === 1 && !f.offset) return { text: "Trage ein, womit gerechnet wird." };
+      return { ok: true, danger: f.action === "delete", go: f.action === "delete" ? "Löschen" : "Ändern", text: el("b", {}, `${amount(p.count)} ${p.count === 1 ? "wird" : "werden"} ${f.action === "delete" ? "gelöscht" : "geändert"}.`) };
+    },
+  },
+  drop: {
+    icon: "delete-outline", title: "Messreihen löschen", text: "Komplett aus der Datenbank, samt Name", go: "Löschen",
+    start: () => ({ names: [], backup: true, query: "" }),
+    form(f) {
+      const chosen = new Set(f.names), words = f.query.toLowerCase();
+      const all = state.measurements;
+      const line = (m) => el("label", { class: "row" },
+        el("input", { type: "checkbox", checked: chosen.has(m.name), onchange: run((event) => change({ names: event.target.checked ? [...f.names, m.name] : f.names.filter((x) => x !== m.name) })) }),
+        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)));
+      const search = el("input", { id: "job-query", type: "search", value: f.query, placeholder: "Suchen, auch nach aufgezeichneten", "aria-label": "Messreihe suchen", oninput: (event) => { f.query = event.target.value; renderPage(); } });
+      if (!all) return el("p", { class: "none" }, "Messreihen werden gelesen.");
+      const found = all.filter((m) => !chosen.has(m.name) && m.name.toLowerCase().includes(words) && (words || !m.entity));
+      return [
+        switchRow(f, "backup", "Sicherung behalten", "30 Tage lang rückgängig zu machen. Ohne Sicherung geht es schneller und endgültig."),
+        f.names.length ? [el("h3", {}, "Ausgewählt"), f.names.map((name) => line(all.find((m) => m.name === name) ?? { name, last: "0" }))] : null,
+        el("h3", {}, words ? "Gefunden" : "Werden nicht mehr aufgezeichnet"),
+        el("div", { class: "row wide" }, search),
+        found.slice(0, 100).map(line), found.length > 100 ? el("p", { class: "hint" }, `${found.length - 100} weitere, bitte suchen.`) : null,
+        found.length ? null : el("p", { class: "hint" }, words ? "Nichts gefunden." : "Alle Messreihen gehören zu aufgezeichneten Entitäten."),
+      ];
+    },
+    body: (f) => (f.names.length ? { names: f.names, backup: f.backup, stop: true } : "Wähle Messreihen aus, die weg können."),
+    preview: (f, p) => p.names.map((x) => row(x.name, byMeasurement(x.name) && state.entities.find((e) => e.id === byMeasurement(x.name))?.on ? "Die Aufzeichnung wird dabei ausgeschaltet." : "", value(amount(x.count)))),
+    effect(f, p) {
+      if (f.backup && !p.space) return { text: "Für die Sicherung ist zu wenig Platz. Ohne Sicherung ginge es." };
+      const n = p.names.length;
+      return { ok: true, danger: true, text: [el("b", {}, `${n === 1 ? "1 Messreihe" : `${n} Messreihen`} mit ${amountOf(p.count)} ${n === 1 ? "verschwindet" : "verschwinden"}. `), f.backup ? "Eine Sicherung bleibt 30 Tage." : "Das lässt sich nicht rückgängig machen."] };
+    },
+  },
+};
+
+function csvRows(f) {
+  const p = state.job.preview;
+  const file = el("input", { id: "job-file", type: "file", accept: ".csv,.txt,.tsv,text/*", "aria-label": "CSV-Datei", onchange: run((event) => (event.target.files[0] ? upload(f, event.target.files[0]) : null)) });
+  const columns = p?.columns?.map((c, i) => [String(i), c.example ? `${c.name}, z. B. ${c.example}` : c.name]);
+  return [
+    row("Datei", f.fileName ?? "Trennzeichen und Datum erkennt die App", el("label", { class: "btn main file" }, f.fileName ? "Andere wählen" : "Datei wählen", file)),
+    columns ? [
+      row("Zeit steht in", "", choice(columns, String(f.time ?? p.time), (x) => change({ time: Number(x) }), { id: "job-time" }), { label: "job-time" }),
+      row("Wert steht in", "", choice(columns, String(f.value ?? p.value), (x) => change({ value: Number(x) }), { id: "job-valuecolumn" }), { label: "job-valuecolumn" }),
+    ] : null,
+    p?.names?.length > 1 ? row("Reihe in der Datei", "", choice([["", "Bitte wählen"], ...p.names.map((x) => [x, x])], f.only ?? "", (only) => change({ only }), { id: "job-only" }), { label: "job-only" }) : null,
+  ];
+}
+
+function statisticRows(f) {
+  if (!f.statistics) {
+    f.statistics = [];
+    run(async () => { f.statistics = (await api("statistics")).map((x) => x.id); renderPage(); })();
+  }
+  return nameRow(f, "statistic", "Quelle", "Stundenwerte, leer: die des Ziels", f.statistics);
+}
+
+async function upload(f, file) {
+  const id = `${Date.now()}`, part = 1500000;
+  for (let at = 0; at === 0 || at < file.size; at += part) {
+    const bytes = new Uint8Array(await file.slice(at, at + part).arrayBuffer());
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 30000) text += String.fromCharCode(...bytes.subarray(i, i + 30000));
+    await api("upload", "POST", { id, data: btoa(text), first: at === 0 });
+    toast(`${Math.min(100, Math.round(((at + part) / Math.max(1, file.size)) * 100))} % übertragen.`);
+  }
+  await change({ upload: id, fileName: file.name, time: undefined, value: undefined, only: "" });
+}
+
+// Names in the source, only once for each database
+function loadNames(f, connection) {
+  const key = JSON.stringify(connection);
+  if (f.namesOf !== key) {
+    Object.assign(f, { namesOf: key, names: null, fieldsOf: "" });
+    run(async () => {
+      const { measurements } = await api("explore", "POST", { connection });
+      if (f.namesOf !== key) return;
+      f.names = measurements;
+      renderPage();
+    })();
+  }
+  if (f.measurement && f.fieldsOf !== f.measurement) {
+    f.fieldsOf = f.measurement;
+    run(async () => { f.fields = (await api("explore", "POST", { connection, measurement: f.measurement })).fields; renderPage(); })();
+  }
+}
+
+function loadFields(f) {
+  f.fields = [];
+  const now = Date.now(), { entity } = f;
+  run(async () => {
+    const found = await api(`entities/${encoded(entity)}/values?${new URLSearchParams({ from: now - 1000, to: now, limit: 1 })}`);
+    if (f.entity === entity) f.fields = found.fields;
+    renderPage();
+  })();
+}
+
+// --- frame ----------------------------------------------------------------------
+
+export function openJob(kind, form = {}) {
+  const old = state.job;
+  if (kind === "held") state.job = { kind };
+  // A job that was not started keeps its form
+  else if (old?.kind === kind && !Object.keys(form).length) return go("care");
+  else state.job = { kind, form: { ...JOBS[kind].start(), ...form }, preview: null, error: "", request: 0, from: state.page === "list" ? state.selected : null };
+  run(() => go("care"))();
+  if (kind !== "held") plan(0);
+}
+
+async function change(update) {
+  const { job } = state;
+  Object.assign(job.form, update);
+  if ("entity" in update) job.form.fields = job.kind === "change" ? null : job.form.fields;
+  if (job.kind === "outliers" && "points" in update) job.form.spared = null;
+  job.done = null;
+  document.activeElement?.blur();
+  plan();
+}
+
+// The preview follows every change of the form
+let timer;
+function plan(delay = 250) {
+  const { job } = state;
+  const body = JOBS[job.kind].body(job.form);
+  const request = ++job.request;
+  clearTimeout(timer);
+  const ready = typeof body === "object";
+  Object.assign(job, { error: "", loading: ready, preview: ready || job.form.source === "csv" ? job.preview : null, hint: ready ? "" : body, body: ready ? body : null });
+  renderPage();
+  if (!ready) return;
+  timer = setTimeout(async () => {
+    let preview = null, error = "";
+    try {
+      preview = await api("job/preview", "POST", { kind: job.kind, ...body });
+    } catch (problem) {
+      error = problem.message;
+    }
+    if (request !== job.request) return;
+    Object.assign(job, { preview: preview ?? (job.form.source === "csv" && job.preview ? { ...job.preview, count: 0, checks: [], charts: [] } : null), error, loading: false });
+    if (state.job === job) renderPage();
+  }, delay);
+}
+
+async function start() {
+  const { job } = state, spec = JOBS[job.kind];
+  const body = spec.order ? spec.order(job.form, job.preview) : job.body;
+  state.running = (await api("job", "POST", { kind: job.kind, ...body })).job;
+  job.started = true;
+  renderPage();
+  await follow();
+}
+
+export async function undo(id) {
+  state.running = (await api("job", "POST", { kind: "undo", id })).job;
+  if (state.page === "care") renderPage();
+  await follow();
+  toast(state.running.state === "done" ? state.running.text : state.running.error || state.running.text);
+}
+
+// Until the job is over, then everything that may have changed is read again
+let following = null;
+export function follow() {
+  following ??= (async () => {
+    try {
+      while (state.running?.state === "running") {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        state.running = (await api("job")).job;
+        if (state.page === "care") renderBar();
+      }
+    } finally {
+      following = null;
+    }
+    const { job } = state;
+    if (job?.started) Object.assign(job, { started: false, done: state.running });
+    await loadCare();
+    if (state.selected && state.detail) await loadValues();
+  })();
+  return following;
+}
+
+export async function loadCare() {
+  [state.journal, state.held, state.condensed] = await Promise.all([api("journal"), api("held"), api("condense"), loadEntities()]);
+  if (state.page === "care") renderPage();
+  try {
+    state.measurements = await api("measurements");
+  } catch {
+    // Without database there is a message on the page of the state
+  }
+  if (state.page === "care") renderPage();
+}
+
+export function carePane() {
+  const current = state.job?.kind;
+  const groups = new Set();
+  const entries = state.journal.filter((e) => !e.group || (!groups.has(e.group) && groups.add(e.group)));
+  return [
+    block("Zu entscheiden", row("Zurückgehaltene Werte", state.held.length ? `${amount(state.held.length)} mit unmöglichem Sprung` : "Nichts offen", null, { icon: "alert-circle-outline", go: () => openJob("held"), cls: current === "held" ? "cur" : "" })),
+    block("Aufträge", Object.entries(JOBS).map(([kind, job]) => row(job.title, job.text, null, { icon: job.icon, go: () => openJob(kind), cls: current === kind ? "cur" : "" }))),
+    block("Protokoll",
+      el("p", { class: "hint" }, entries.length ? "30 Tage lang rückgängig zu machen." : "Noch keine Eingriffe. Hier lassen sie sich 30 Tage lang rückgängig machen."),
+      entries.slice(0, 100).map((entry) => {
+        const same = entry.group ? state.journal.filter((e) => e.group === entry.group) : [entry];
+        const shown = same.length > 1 ? { ...entry, count: same.reduce((sum, e) => sum + e.count, 0) } : entry;
+        return journalRow(shown, { name: same.length > 1 ? `${same.length} Messreihen` : nameOf(byMeasurement(entry.measurement) ?? entry.measurement) });
+      })),
+  ];
+}
+
+export const closeJob = () => $("split").classList.remove("open");
+
+export function carePage() {
+  const { job } = state;
+  if (!job) return [headline("Datenpflege", "Links einen Auftrag wählen. Nichts ändert sich, bevor du die Vorschau bestätigst.")];
+  if (job.kind === "held") return heldPage();
+  const spec = JOBS[job.kind], p = job.preview;
+  return [
+    headline(spec.title, spec.text, { back: closeJob }),
+    el("div", { class: "jobcols" },
+      block("Auswahl", spec.form(job.form)),
+      block("Vorschau", job.error ? note(job.error) : job.hint ? el("p", { class: "none" }, job.hint) : !p ? el("p", { class: "none" }, "Wird berechnet.") : el("div", { class: job.loading ? "stale" : "" }, spec.preview(job.form, p)))),
+    el("div", { id: "jobbar", class: "jobbar", role: "status" }, bar()),
+  ];
+}
+
+function renderBar() {
+  const box = $("jobbar");
+  if (box) refill(box, bar());
+}
+
+function bar() {
+  const { job, running } = state, spec = JOBS[job.kind];
+  if (running?.state === "running") {
+    const share = running.total ? Math.min(100, Math.round((running.done / running.total) * 100)) : 0;
+    return [
+      el("span", { class: "grow" }, el("b", {}, `${running.title}: `), running.total ? `${formatNumber(running.done)} von ${formatNumber(running.total)}` : "läuft", el("progress", { max: 100, value: running.total ? share : null })),
+      running.kind === "undo" ? null : button("Abbrechen", async () => { await api("job/cancel", "POST"); toast("Wird abgebrochen, alles kommt zurück."); }),
+    ];
+  }
+  if (job.done) {
+    const ok = job.done.state === "done", entry = ok && job.done.entry && state.journal.some((e) => e.id === job.done.entry) ? job.done.entry : null;
+    return [
+      el("span", { class: `grow done ${ok ? "good" : "bad"}` }, icon(ok ? "check-circle-outline" : "alert-circle-outline"), el("span", {}, el("b", {}, ok ? "Erledigt. " : "Nicht erledigt. "), job.done.text || job.done.error)),
+      entry ? button("Rückgängig", async () => { await undo(entry); job.done = null; plan(0); }) : null,
+      job.from && ok ? button("Verlauf ansehen", async () => { await go("list"); }) : null,
+      button("Neuer Auftrag", () => { job.done = null; plan(0); }, "main"),
+    ];
+  }
+  const effect = job.preview && !job.error && !job.hint ? spec.effect(job.form, job.preview) : { text: "Nichts ändert sich, bevor du hier bestätigst." };
+  return [
+    el("span", { class: "grow" }, effect.text),
+    button(effect.go ?? spec.go, start, effect.danger ? "danger" : "main", { id: "job-go", disabled: !effect.ok || job.loading }),
+  ];
+}
+
+const REASONS = { drop: "Zähler fällt plötzlich", zero: "plötzliche 0", jump: "zu großer Sprung" };
+
+function heldPage() {
+  const decide = (ids, write) => async () => {
+    const { count } = await api("held", "POST", { ids, write });
+    toast(`${amount(count)} ${write ? "geschrieben" : "verworfen"}.`);
+    await loadCare();
+  };
+  const all = state.held.map((h) => h.id);
+  return [
+    headline("Zurückgehaltene Werte", "Diese Werte stehen nicht in der Datenbank. Ohne Entscheidung verfallen sie nach 60 Tagen.", { back: closeJob }),
+    block("", [...state.held].reverse().map((h) => {
+      const unit = h.unit ? ` ${h.unit}` : "";
+      return row(`${h.name}: ${german(h.state)}${unit}`, `${formatTime(nsToMs(h.time))}, ${REASONS[h.reason] ?? h.reason}, davor ${german(h.before)}${unit}${h.after === null ? "" : `, danach ${german(h.after)}${unit}`}`,
+        [button("Doch schreiben", decide([h.id], true)), button("Verwerfen", decide([h.id], false), "main")], { cls: "wide" });
+    }),
+    all.length > 1 ? el("div", { class: "foot" }, button("Alle verwerfen", decide(all, false))) : null,
+    all.length ? null : el("p", { class: "none" }, "Nichts zu entscheiden. Geprüft werden Zähler, und bei jeder Entität, was du unter „Prüfen“ einschaltest.")),
+  ];
+}

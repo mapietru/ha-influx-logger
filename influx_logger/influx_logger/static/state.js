@@ -1,0 +1,66 @@
+// What the page knows. Everything else is drawn from here.
+
+export const $ = (id) => document.getElementById(id);
+
+export const state = {
+  page: "list",
+  entities: [],
+  query: "",
+  // "on": recorded, "all", "recent": switched on in the last 24 hours
+  filter: "on",
+  view: { group: "area", attributes: false, collapsed: [], width: 336 },
+  sparks: {},
+  selected: null,
+  detail: null,
+  range: "day",
+  from: 0,
+  to: 0,
+  // Attribute in the chart, empty for the value itself
+  field: "",
+  // Part of the range marked in the chart
+  mark: null,
+  dragging: false,
+  limit: 100,
+  values: null,
+  loadedAt: 0,
+  picked: new Set(),
+  editing: null,
+  confirm: null,
+  // Values of the HA history that can be taken over: {id, count, start}
+  offer: null,
+  declined: new Set(),
+  // Numbers for texts that are not saved yet: {text: input}
+  draft: {},
+  // Stored values with another number than now: {id, count}
+  stored: null,
+  // Page of a job: {kind, form, preview, error, ...} or {kind: "held"}
+  job: null,
+  // The job at work in the app, or the last one
+  running: null,
+  journal: [],
+  held: [],
+  condensed: [],
+  measurements: null,
+  status: null,
+  activity: null,
+  facts: null,
+  settings: null,
+  proposals: [],
+};
+
+// The view belongs to the device, not to the app
+try {
+  const { group, attributes, collapsed, width } = JSON.parse(localStorage.getItem("influx_logger_view") ?? "{}");
+  Object.assign(state.view, group !== undefined && { group }, attributes && { attributes }, collapsed && { collapsed }, width && { width });
+} catch {
+  // Storage can be blocked, the defaults remain
+}
+
+export function keepView(change) {
+  Object.assign(state.view, change);
+  try {
+    localStorage.setItem("influx_logger_view", JSON.stringify(state.view));
+  } catch {
+    // Only valid until the page is loaded again
+  }
+}
