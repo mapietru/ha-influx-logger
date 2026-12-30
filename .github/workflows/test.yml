@@ -1,0 +1,63 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly against the current Home Assistant, breaking changes show up early
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      influxdb:
+        image: influxdb:1.13
+        env:
+          INFLUXDB_HTTP_AUTH_ENABLED: "true"
+          INFLUXDB_ADMIN_USER: admin
+          INFLUXDB_ADMIN_PASSWORD: admin
+        ports:
+          - 8086:8086
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - name: Start Home Assistant
+        run: |
+          cp -r tests/ha /tmp/ha
+          docker run -d --name ha --network host -v /tmp/ha:/config \
+            ghcr.io/home-assistant/home-assistant:stable
+          timeout 180 sh -c \
+            'until curl -sf http://127.0.0.1:8123/api/onboarding; do sleep 2; done'
+          sleep 5
+      - name: Unit and live tests
+        env:
+          HA_URL: http://127.0.0.1:8123
+          INFLUX_URL: http://127.0.0.1:8086
+        run: pytest -v
+      - name: Home Assistant log
+        if: failure()
+        run: docker logs ha
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t influx_logger influx_logger
+      - name: Starts and stops cleanly
+        run: |
+          docker run -d --init --name app influx_logger
+          sleep 5
+          docker logs app
+          docker stop app
+          test "$(docker inspect app --format '{{.State.ExitCode}}')" = 0

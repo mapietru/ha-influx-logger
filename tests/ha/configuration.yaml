@@ -1,0 +1,28 @@
+# Home Assistant for the live tests, see tests/conftest.py
+api:
+websocket_api:
+config:
+onboarding:
+history:
+recorder:
+input_boolean:
+  lampe:
+  start:
+automation:
+  - id: a1
+    alias: Lampe folgt Start
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.start
+        to: "on"
+    actions:
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.lampe
+script:
+  aus:
+    alias: Alles aus
+    sequence:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.lampe

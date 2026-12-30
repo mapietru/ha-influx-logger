@@ -1,0 +1,22 @@
+name: Influx Logger
+version: "0.1.0"
+slug: influx_logger
+description: Schreibt ausgewählte Entitäten nach InfluxDB 1.x, je Entität einstellbar
+url: https://github.com/mapietru/ha-influx-logger
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+homeassistant: 2026.3.0
+homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:database-clock
+panel_title: Influx Logger
+# Time to save the buffer when the app is stopped, the default is 10 seconds
+timeout: 30
+watchdog: tcp://[HOST]:[PORT:8099]
+# No options, everything is set in the app itself
+options: {}
+schema: {}
