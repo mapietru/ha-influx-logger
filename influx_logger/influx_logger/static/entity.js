@@ -9,10 +9,12 @@ import { amount, block, button, choice, encoded, german, headline, iconButton, n
 import { api, el, formatNumber, formatState, formatTime, formatValue, nsToMs, parseNumber, RANGES, range, shifted, toInput, word } from "./util.js";
 import { navigate } from "./app.js";
 
+// On a narrow page the rules follow below the values
+const firstLimit = () => (!state.mark && matchMedia("(max-width: 1180px)").matches ? 10 : 100);
 const compare = new Intl.Collator("de", { numeric: true }).compare;
 
 export async function select(id) {
-  if (state.selected !== id) Object.assign(state, { detail: null, values: null, field: "", mark: null, limit: 100, picked: new Set(), editing: null, confirm: null, offer: null, draft: {}, stored: null });
+  if (state.selected !== id) Object.assign(state, { detail: null, values: null, field: "", mark: null, limit: firstLimit(), picked: new Set(), editing: null, confirm: null, offer: null, draft: {}, stored: null });
   state.selected = id;
   $("split").classList.add("open");
   $("main").scrollTop = 0;
@@ -61,7 +63,7 @@ export async function loadValues() {
 }
 
 export const loadRange = (change) => {
-  Object.assign(state, { mark: null, limit: 100 }, change);
+  Object.assign(state, { mark: null, limit: firstLimit() }, change);
   return loadValues();
 };
 

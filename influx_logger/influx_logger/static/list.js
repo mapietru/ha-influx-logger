@@ -111,6 +111,11 @@ export function renderList() {
   while (rows.children.length > nodes.length) rows.lastChild.remove();
 }
 
+export async function selectFirst() {
+  const first = $("rows")?.querySelector(".ent .eb");
+  if (first) await run(() => select(first.dataset.id))();
+}
+
 // The same node as long as its content is the same
 function cached(key, content, make) {
   const signature = JSON.stringify(content);
@@ -132,7 +137,7 @@ function entityRow(entity) {
   const sub = state.view.group === "area" ? entity.id : [entity.area, entity.id].filter(Boolean).join(" · ");
   return cached(entity.id, [entity, selected, points, sub], () => el("div", { class: `ent ${selected ? "cur" : ""}` },
     toggleSwitch(entity.on, `${entity.name} aufzeichnen`, () => toggle(entity)),
-    el("button", { type: "button", class: "eb", title: [entity.name, place(entity), entity.id].filter(Boolean).join("\n"), onclick: run(() => select(entity.id)) },
+    el("button", { type: "button", class: "eb", "data-id": entity.id, title: [entity.name, place(entity), entity.id].filter(Boolean).join("\n"), onclick: run(() => select(entity.id)) },
       el("span", { class: "tx" }, el("b", {}, entity.name), el("span", {}, entity.renamed ? el("em", {}, "umbenannt, ") : null, sub)),
       el("span", { class: "v" }, el("span", { class: "cut" }, formatState(entity)), spark(points)))));
 }

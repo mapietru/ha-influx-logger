@@ -133,8 +133,8 @@ export function bars(items) {
 
 export function hourBars(hours) {
   const most = Math.max(1, ...hours.map(([, count]) => count));
-  return el("div", { class: "hours", role: "img", "aria-label": "Geschriebene Werte je Stunde" }, hours.map(([t, count]) => {
+  return el("div", { class: "hours", role: "img", "aria-label": "Geschriebene Werte je Stunde" }, hours.map(([t, count], i) => {
     const hour = new Date(t).getHours(), text = `${String(hour).padStart(2, "0")}:00`;
-    return el("span", { title: `ab ${text}: ${formatNumber(count)} Werte` }, el("i", { style: `height:${(count / most) * 100}%` }), hour % 6 ? null : el("em", {}, text));
+    return el("span", { title: `ab ${text}: ${formatNumber(count)} Werte` }, el("i", { style: `height:${(count / most) * 100}%` }), hour % 6 || i > 21 ? null : el("em", {}, text));
   }));
 }

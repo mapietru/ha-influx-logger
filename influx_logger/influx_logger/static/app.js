@@ -2,7 +2,7 @@
 
 import { carePage, carePane, follow, loadCare } from "./care.js";
 import { idle, isFixed, loadDetail, loadValues, renderEntity, select } from "./entity.js";
-import { listPane, loadEntities, loadSparks, renderList } from "./list.js";
+import { listPane, loadEntities, loadSparks, renderList, selectFirst } from "./list.js";
 import { loadStatusPage, settingsPage, statusPage } from "./pages.js";
 import { $, keepView, state } from "./state.js";
 import { icon, refill, run, toast } from "./ui.js";
@@ -99,6 +99,11 @@ export function navigate(path) {
   else toast("Das geht nur innerhalb von Home Assistant.");
 }
 
+// Nothing chosen yet: a wide page would be half empty
+function preselect() {
+  if (state.page === "list" && !state.selected && matchMedia("(min-width: 821px)").matches) selectFirst();
+}
+
 // Direct link to an entity: /app/<slug>/<entity id>
 let lastRoute = null;
 window.addEventListener("message", (event) => {
@@ -109,6 +114,7 @@ window.addEventListener("message", (event) => {
   if (path === lastRoute) return;
   lastRoute = path;
   if (/^[a-z0-9_]+\.[a-z0-9_]+$/.test(path)) run(async () => { await go("list"); await select(path); })();
+  else preselect();
 });
 $("menu").addEventListener("click", () => window.parent.postMessage({ type: "home-assistant/toggle-menu" }, window.location.origin));
 
@@ -118,6 +124,7 @@ await Promise.all([loadStatus(), run(loadEntities)(), run(async () => { state.se
 if (state.status?.configured === false) await run(() => go("settings"))();
 else run(loadSparks)();
 if (embedded) window.parent.postMessage({ type: "home-assistant/subscribe-properties" }, window.location.origin);
+else preselect();
 
 // The page keeps itself up to date, but never while something is picked or typed
 const typing = () => $("main").contains(document.activeElement) && document.activeElement.matches("input:not([type=checkbox]), select, textarea");

@@ -477,7 +477,8 @@ function heldPage() {
     headline("Zurückgehaltene Werte", "Diese Werte stehen nicht in der Datenbank. Ohne Entscheidung verfallen sie nach 60 Tagen.", { back: closeJob }),
     block("", [...state.held].reverse().map((h) => {
       const unit = h.unit ? ` ${h.unit}` : "";
-      return row(`${h.name}: ${german(h.state)}${unit}`, `${formatTime(nsToMs(h.time))}, ${REASONS[h.reason] ?? h.reason}, davor ${german(h.before)}${unit}${h.after === null ? "" : `, danach ${german(h.after)}${unit}`}`,
+      const show = (x) => (x === "" || !Number.isFinite(Number(x)) ? x : formatNumber(Number(x))) + unit;
+      return row(`${h.name}: ${show(h.state)}`, `${formatTime(nsToMs(h.time))}, ${REASONS[h.reason] ?? h.reason}, davor ${show(h.before)}${h.after === null ? "" : `, danach ${show(h.after)}`}`,
         [button("Doch schreiben", decide([h.id], true)), button("Verwerfen", decide([h.id], false), "main")], { cls: "wide" });
     }),
     all.length > 1 ? el("div", { class: "foot" }, button("Alle verwerfen", decide(all, false))) : null,

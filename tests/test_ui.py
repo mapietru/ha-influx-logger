@@ -79,7 +79,9 @@ async def fits(page):
 
 
 async def area(page, name):
-    await page.click(f"[data-page={name}]")
+    tab = page.locator(f"[data-page={name}]")
+    await tab.click()
+    await expect(tab).to_have_attribute("aria-current", "page")
 
 
 async def entity(page, name, everything=False):
@@ -145,6 +147,8 @@ async def data(app, ha, influx):
 
 async def test_list(page, app, data):
     await expect(page.locator(".ent").first).to_be_visible()
+    # A wide page shows the first entity at once, a phone the list
+    await expect(page.locator(".ent.cur")).to_have_count(int(page.device == "pc"))
     await fits(page)
     await page.fill("#search", "pumpe leistung")
     await expect(page.locator(".ent")).to_have_count(1)
