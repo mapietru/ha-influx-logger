@@ -5,7 +5,7 @@ import { condenseText, openJob, undo } from "./care.js";
 import { attributeText, loadEntities, neighbour, place, renderList, setAttribute, toggle } from "./list.js";
 import { groupedRows, ruleRows, STORE, summary } from "./rules.js";
 import { $, state } from "./state.js";
-import { amount, block, button, choice, encoded, german, headline, iconButton, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
+import { amount, block, button, choice, encoded, german, headline, iconButton, inOrder, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
 import { api, el, formatNumber, formatState, formatTime, formatValue, nsToMs, parseNumber, RANGES, range, shifted, toInput, word } from "./util.js";
 import { moreInfo, navigate } from "./app.js";
 
@@ -14,7 +14,7 @@ const firstLimit = () => (!state.mark && matchMedia("(max-width: 1180px)").match
 const collate = new Intl.Collator("de", { numeric: true }).compare;
 
 export async function select(id) {
-  if (state.selected !== id) Object.assign(state, { detail: null, values: null, field: "", mark: null, limit: firstLimit(), picked: new Set(), editing: null, confirm: null, offer: null, draft: {}, stored: null, past: [], compare: null });
+  if (state.selected !== id) Object.assign(state, { detail: null, values: null, field: "", mark: null, limit: firstLimit(), picked: new Set(), editing: null, confirm: null, offer: null, draft: {}, adding: {}, stored: null, past: [], compare: null });
   state.selected = id;
   $("split").classList.add("open");
   $("main").scrollTop = 0;
@@ -29,9 +29,10 @@ export function close() {
 }
 
 export async function loadDetail() {
-  const id = state.selected;
+  const id = state.selected, before = state.detail;
   const detail = await api(`entities/${encoded(id)}`);
-  if (state.selected !== id) return;
+  // This answer can be older than a change that was saved meanwhile
+  if (state.selected !== id || (state.detail !== before && state.detail === latest)) return;
   const changed = JSON.stringify(detail) !== JSON.stringify(state.detail);
   state.detail = detail;
   if (changed) renderEntity();
@@ -224,11 +225,18 @@ function offerBar(d) {
 
 // --- rules ------------------------------------------------------------------
 
-async function put(d, body) {
-  const detail = await api(`entities/${encoded(d.id)}`, "PUT", { rules: d.rules, measurement: d.measurement, ...body });
+// What was stored last, also after a change to another entity
+let latest = null;
+
+// change gets the present rules, a second change must not undo the first one
+async function put(d, change) {
+  await inOrder(async () => {
+    const now = [state.detail, latest].find((x) => x?.id === d.id) ?? d;
+    latest = await api(`entities/${encoded(d.id)}`, "PUT", { rules: now.rules, measurement: now.measurement, ...change(now) });
+    if (state.detail?.id === d.id) state.detail = latest;
+  });
   toast("Gespeichert.");
   if (state.selected === d.id) {
-    state.detail = detail;
     document.activeElement?.blur();
     renderEntity();
   }
@@ -238,14 +246,14 @@ async function put(d, body) {
 }
 
 function rulesPart(d) {
-  const save = (change) => put(d, { rules: Object.fromEntries(Object.entries({ ...d.rules, ...change }).filter(([, x]) => x !== null)) });
+  const save = (change) => put(d, ({ rules }) => ({ rules: Object.fromEntries(Object.entries({ ...rules, ...change }).filter(([, x]) => x !== null)) }));
   const kind = d.kind ?? "pair", texts = STORE[kind];
   const options = Object.entries(texts).filter(([key]) => key !== "time" || d.date || d.rules.store === "time");
   if (kind === "pair") options.unshift(["", `${texts[d.defaults.store_switch ?? "auto"]} (Vorgabe)`]);
   const store = d.rules.store ?? "auto";
   const storeSelect = choice(options, kind === "pair" ? d.rules.store ?? "" : texts[store] ? store : "auto", (key) => save({ store: key || null }), { id: "rule-store" });
   const alias = textInput(d.measurement, d.id, { id: "rule-alias" });
-  alias.addEventListener("change", run(() => put(d, { measurement: alias.value })));
+  alias.addEventListener("change", run(() => put(d, () => ({ measurement: alias.value }))));
   const rows = ruleRows(d, d.rules, d.defaults, save);
   const at = rows.findLastIndex(([group]) => group === "Schreiben") + 1;
   rows.splice(at, 0,
@@ -263,7 +271,7 @@ function rulesPart(d) {
     effective === "bool" ? el("p", { class: "warn" }, "Neue Werte kommen in das eigene Feld value_bool. Grafana-Abfragen auf value sehen sie nicht, und Mittelwerte gehen mit true/false nicht.")
       : effective === "text" ? el("p", { class: "warn" }, "Grafana-Abfragen auf value sehen neue Werte dann nicht mehr.") : null,
     el("p", { class: "hint wrap" }, "Geschrieben wird: ", el("code", {}, written || "nichts, zurzeit kein Wert")),
-    Object.keys(d.rules).some((key) => key !== "attributes") ? el("div", { class: "foot" }, button("Alles auf Vorgabe", () => put(d, { rules: d.rules.attributes ? { attributes: d.rules.attributes } : {} }))) : null);
+    Object.keys(d.rules).some((key) => key !== "attributes") ? el("div", { class: "foot" }, button("Alles auf Vorgabe", () => put(d, ({ rules }) => ({ rules: rules.attributes ? { attributes: rules.attributes } : {} })))) : null);
 }
 
 // Which number belongs to which text. All changes are saved together, otherwise
@@ -276,7 +284,7 @@ function numbersEditor(d) {
     for (const [text, input] of Object.entries(draft)) numbers[text] = parseNumber(input);
     state.draft = {};
     try {
-      await put(d, { numbers });
+      await put(d, () => ({ numbers }));
     } catch (error) {
       state.draft = draft;
       throw error;
@@ -289,8 +297,12 @@ function numbersEditor(d) {
     input.addEventListener("input", () => { draft[text] = input.value; refresh(); });
     return row(word(d, text), word(d, text) === text ? "" : text, input, { label: `number-${i}` });
   });
-  const name = textInput("", "weiterer Text", { id: "number-name", "aria-label": "Weiterer Text" });
-  const number = textInput("", "Zahl", { id: "number-value", "aria-label": "Zahl für den weiteren Text", inputmode: "decimal" });
+  // Half typed texts stay when the page is drawn again
+  const { adding } = state;
+  const name = textInput(adding.name ?? "", "weiterer Text", { id: "number-name", "aria-label": "Weiterer Text" });
+  const number = textInput(adding.number ?? "", "Zahl", { id: "number-value", "aria-label": "Zahl für den weiteren Text", inputmode: "decimal" });
+  name.addEventListener("input", () => { adding.name = name.value; });
+  number.addEventListener("input", () => { adding.number = number.value; });
   refresh();
   const different = state.stored?.id === d.id ? state.stored.count : 0;
   return block("Zahl zu jedem Text", rows,
@@ -298,7 +310,7 @@ function numbersEditor(d) {
       if (!name.value.trim()) throw new Error("Bitte den Text eingeben.");
       parseNumber(number.value);
       draft[name.value.trim()] = number.value;
-      name.value = number.value = "";
+      state.adding = {};
       renderEntity();
     })),
     buttons,

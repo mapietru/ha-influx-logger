@@ -7,7 +7,7 @@ import { select } from "./entity.js";
 import { loadEntities } from "./list.js";
 import { groupedRows, ruleRows, RULES } from "./rules.js";
 import { state } from "./state.js";
-import { amount, block, button, formatSize, german, headline, row, run, textInput, toast, value } from "./ui.js";
+import { amount, block, button, formatSize, german, headline, inOrder, row, run, textInput, toast, value } from "./ui.js";
 import { api, el, formatAgo, formatNumber, formatTime, nsToMs } from "./util.js";
 
 
@@ -90,10 +90,12 @@ export function settingsPage() {
   if (!state.settings) return [headline("Wird geladen", "")];
   const { defaults } = state.settings;
   const save = async (change) => {
-    const next = { ...defaults, ...change };
-    if (change.attributes) next.attributes = change.attributes === "all" ? "all" : [];
-    await api("settings/defaults", "PUT", next);
-    state.settings = await api("settings");
+    await inOrder(async () => {
+      const next = { ...state.settings.defaults, ...change };
+      if (change.attributes) next.attributes = change.attributes === "all" ? "all" : [];
+      await api("settings/defaults", "PUT", next);
+      state.settings = await api("settings");
+    });
     toast("Gespeichert.");
     document.activeElement?.blur();
     renderPage();
@@ -111,6 +113,9 @@ export function settingsPage() {
   ];
 }
 
+// Stays when a rule is saved meanwhile
+const checked = el("div", { class: "result", role: "status" });
+
 function connectionBlock() {
   const { connection } = state.settings;
   const url = textInput(connection.url, "http://influxdb.local:8086", { id: "db-url", inputmode: "url" });
@@ -118,7 +123,8 @@ function connectionBlock() {
   const user = textInput(connection.username, "ohne Anmeldung", { id: "db-user", autocomplete: "off" });
   const password = textInput("", connection.has_password ? "gespeichert" : "", { id: "db-password", type: "password", autocomplete: "new-password" });
   const access = () => ({ url: url.value, database: database.value, username: user.value, password: password.value });
-  const result = el("div", { class: "result", role: "status" });
+  const result = checked;
+  if (!result.isConnected) result.replaceChildren();
   // Only an access that works is stored
   const connect = async (create) => {
     result.replaceChildren("Wird geprüft.");

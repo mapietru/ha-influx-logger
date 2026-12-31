@@ -29,6 +29,14 @@ export function run(action) {
   };
 }
 
+// Changes are saved one after the other, each on top of the one before
+let saving = Promise.resolve();
+export function inOrder(action) {
+  const done = saving.then(action);
+  saving = done.catch(() => {});
+  return done;
+}
+
 export const button = (text, action, cls = "", extra = {}) => el("button", { class: `btn ${cls}`, type: "button", onclick: run(action), ...extra }, text);
 export const iconButton = (name, label, action, extra = {}) => el("button", { class: "ib", type: "button", "aria-label": label, title: label, onclick: run(action), ...extra }, icon(name));
 

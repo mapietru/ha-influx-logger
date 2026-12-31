@@ -284,6 +284,8 @@ async def test_numbers_for_texts(page, app, data):
     await entity(page, "Pumpe Betrieb")
     await page.fill("#number-name", "Leise")
     await page.fill("#number-value", "7")
+    # The page is drawn again, what was typed stays
+    await page.evaluate("import('./static/entity.js').then(m => m.renderEntity())")
     await page.click(".add button")
     await fits(page)
     await page.click("button:text-is('Zahlen speichern')")
@@ -736,6 +738,44 @@ async def test_step_rule_of_an_entity(page, app, ha, data):
     await expect(page.locator(".inspector code")).to_contain_text("value=1798736400000")
     await page.click(".note button:text-is('Nachtragen')")
     await confirm(page, "eine neue Zahl")
+
+
+async def test_two_changes_at_once(page, app, data):
+    """The second change was sent with the rules from before the first one."""
+
+    async def slow(route):
+        await asyncio.sleep(0.5)
+        await route.continue_()
+
+    change = """rules => { for (const [id, value] of rules) {
+        const select = document.getElementById(id);
+        select.value = value;
+        select.dispatchEvent(new Event("change")); } }"""
+    await page.route("**/api/**", slow)
+    await entity(page, "Pumpe Leistung")
+    await page.evaluate(change, [["rule-repeat_min", "5"], ["rule-hold_min", "1"]])
+
+    async def saved():
+        found = (await app.get(f"entities/{data}"))["rules"]
+        return (found.get("repeat_min"), found.get("hold_min")) == (5, 1)
+
+    await wait_for(saved, 8)
+    await page.click("button:text-is('Alles auf Vorgabe')")
+
+    await area(page, "settings")
+    await page.evaluate(change, [["rule-repeat_min", "5"], ["rule-silent_h", "24"]])
+    await page.click("button:text-is('Prüfen und speichern')")
+
+    async def stored():
+        found = (await app.get("settings"))["defaults"]
+        return (found.get("repeat_min"), found.get("silent_h")) == (5, 24)
+
+    await wait_for(stored, 8)
+    # The answer stays, although the page was drawn again
+    await expect(page.locator(".result").first).to_contain_text("Gespeichert")
+    await page.evaluate(change, [["rule-repeat_min", "0"], ["rule-silent_h", "0"]])
+    await asyncio.sleep(3)
+    await page.unroute("**/api/**")
 
 
 async def test_running_job_and_problem(page, app, influx, ha):

@@ -2,7 +2,7 @@
 
 import { spark } from "./chart.js";
 import { $, keepView, state } from "./state.js";
-import { button, choice, encoded, icon, run, segments, toast, toggleSwitch } from "./ui.js";
+import { button, choice, encoded, icon, inOrder, run, segments, toast, toggleSwitch } from "./ui.js";
 import { api, el, formatNumber, formatState } from "./util.js";
 import { loadDetail, loadOffer, loadRange, loadValues, idle, select } from "./entity.js";
 
@@ -152,8 +152,11 @@ function entityRow(entity) {
 }
 
 export async function setAttribute(id, name, on) {
-  await api(`entities/${encoded(id)}/attribute`, "POST", { name, on });
-  await Promise.all([loadEntities(), state.selected === id ? loadDetail() : null]);
+  await inOrder(async () => {
+    await api(`entities/${encoded(id)}/attribute`, "POST", { name, on });
+    if (state.selected === id) await loadDetail();
+  });
+  await loadEntities();
 }
 
 function attributeRow(entity, { name, value, on }) {

@@ -34,6 +34,8 @@ Behoben
 
 - „Stufe statt Schräge“ und „Gleichen Wert wiederholen“ wirken jetzt auch bei „Jeder Empfang“
 - Nach langen Pausen zeichnet der Graph eine Stufe statt einer Schräge
+- Zwei Regeln schnell nacheinander geändert: Die erste Änderung konnte verloren gehen
+- Halb eingetippte Texte unter „Zahl zu jedem Text“ konnten beim Neuzeichnen verschwinden
 
 ## 0.4.0
 

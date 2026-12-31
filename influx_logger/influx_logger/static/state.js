@@ -36,6 +36,7 @@ export const state = {
   declined: new Set(),
   // Numbers for texts that are not saved yet: {text: input}
   draft: {},
+  adding: {},
   // Stored values with another number than now: {id, count}
   stored: null,
   // Page of a job: {kind, form, preview, error, ...} or {kind: "held"}
