@@ -30,6 +30,7 @@ from .influx_v1 import Connection, InfluxError, InfluxV1, ident
 from .influx_v1 import text as quoted
 from .journal import INTERRUPTED, Entry, Journal
 from .lineproto import Point, single_line, to_line
+from .overview import Overview
 from .rules import (
     FIELD_BOOL,
     FIELD_CHANGED_BY,
@@ -37,12 +38,14 @@ from .rules import (
     FIELD_REPEATED,
     FIELD_STATE,
     FIELD_VALUE,
+    MILLISECOND,
     MODE_ALL,
     NO_VALUE_STATES,
     SECOND,
     STATE_NUMBERS,
     STATE_PAIRS,
     STORE_TEXT,
+    STORE_TIME,
     TWO_STATE_DOMAINS,
     EntityLogger,
     Sample,
@@ -50,6 +53,7 @@ from .rules import (
     build_tags,
     entity_kind,
     pair_number,
+    unix_time,
 )
 from .settings import InvalidSettings, Settings, clean_numbers, clean_rules
 from .stats import Stats
@@ -138,7 +142,8 @@ class Service:
         limit = {"limit": memory_limit} if memory_limit else {}
         self.buffer = Buffer(data / "buffer", **limit)
         self.journal = Journal(data / "undo")
-        self.influx = InfluxV1(session, self.settings.connection)
+        self.overview = Overview(data / "overview")
+        self.influx = InfluxV1(session, self.settings.connection, self.overview)
         self.writer = Writer(self.influx, self.buffer, self._load_anchors)
         self.ha = HomeAssistant(
             session,
@@ -213,6 +218,7 @@ class Service:
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        await self.overview.close()
         if self.buffer.in_memory and self.writer.connected:
             try:
                 await asyncio.wait_for(self.writer.flush(), 5)
@@ -939,6 +945,7 @@ class Service:
             if fields:
                 points.append(Point(logger.measurement, tags, fields, int(item["time"])))
         await self._write_points(points)
+        self._settle()
         self.held.remove([item["id"] for item in items])
         return {"count": len(items)}
 
@@ -960,6 +967,12 @@ class Service:
         """A job is over, nothing that was read before is valid any more."""
         self._sparks = (0.0, {})
         self._facts = (0.0, {})
+        self._settle()
+
+    def _settle(self) -> None:
+        """Hourly values may be remembered again, unless something is still going on."""
+        if not self.edit_lock.locked():
+            self.overview.settle()
 
     def status(self) -> dict[str, Any]:
         """Everything for the status page."""
@@ -1148,6 +1161,8 @@ class Service:
             "written": written,
             "numbers": numbers,
             # Not for a plain switch, its two states always are 1 and 0
+            # As Unix time a date needs no table of numbers
+            "date": unix_time(str(state["state"])) is not None if state else False,
             "mappable": kind == "text"
             or (kind != "number" and domain not in TWO_STATE_DOMAINS and bool(numbers)),
             "on": bool(record.get("on")),
@@ -1254,6 +1269,19 @@ class Service:
         self._reconfigure(entity_id)
         self.settings.save()
 
+    def set_numbers(self, entity_id: str, numbers: dict[str, float | None]) -> None:
+        """Assign numbers to some texts, all others stay as they are."""
+        record = self.settings.entity(entity_id)
+        old = record.get("numbers", {})
+        # Without a number and never had one: still open, not a decision
+        record["numbers"] = old | {
+            text: number
+            for text, number in numbers.items()
+            if number is not None or text in old
+        }
+        self._reconfigure(entity_id)
+        self.settings.save()
+
     def resolve_rename(self, entity_id: str, keep: bool) -> None:
         """Answer to the question after a rename."""
         record = self.settings.entity(entity_id)
@@ -1351,7 +1379,8 @@ class Service:
             connection = replace(own, database=str(data.get("database") or "").strip())
         if not connection.url:
             raise InvalidSettings("Bitte die Adresse der Datenbank eingeben.")
-        return InfluxV1(self._session, connection)
+        same = (own.url, own.database) == (connection.url, connection.database)
+        return InfluxV1(self._session, connection, self.overview if same else None)
 
     async def test_connection(
         self, data: dict[str, Any], create: bool = False
@@ -1426,6 +1455,9 @@ class Service:
         for key in ("first", "last"):
             if summary[key]:
                 summary[key]["t"] = str(summary[key]["t"])
+        for key in ("min_at", "max_at"):
+            if summary[key]:
+                summary[key] = str(summary[key])
         listed = summary["count"]
         first, last = mark or (start, end)
         if mark and listed:
@@ -1441,7 +1473,10 @@ class Service:
             "listed": listed,
             # Milliseconds are enough for drawing
             "chart": [[ts // 1_000_000, value] for ts, value in chart],
-            "points": [self._describe(point, field) for point in points],
+            "points": [
+                self._describe(point, field, later.ts if later else None)
+                for point, later in zip(points, [None, *points], strict=False)
+            ],
             "journal": self.journal.list(name),
         }
 
@@ -1466,14 +1501,18 @@ class Service:
         return found[:limit]
 
     @staticmethod
-    def _describe(point: Point, field: str = "") -> dict[str, Any]:
+    def _describe(
+        point: Point, field: str = "", following: int | None = None
+    ) -> dict[str, Any]:
         fields = point.fields
         if fields.get(FIELD_CORRECTED):
             kind = "korrigiert"
         elif fields.get(FIELD_CHANGED_BY):
             kind = f"durch {fields[FIELD_CHANGED_BY]}"
         elif fields.get(FIELD_REPEATED):
-            kind = "wiederholt"
+            # The step belongs to the change one millisecond later
+            step = following is not None and following - point.ts == MILLISECOND
+            kind = "Stufe" if step else "wiederholt"
         elif point.tags.get("source"):
             kind = f"aus {point.tags['source']}"
         else:
@@ -1514,8 +1553,11 @@ class Service:
             raise NotPossible(
                 f"Gerade läuft „{self.care.job.title}“, bitte das Ende abwarten."
             )
-        async with self.edit_lock:
-            yield
+        try:
+            async with self.edit_lock:
+                yield
+        finally:
+            self._settle()
 
     async def delete_points(
         self, entity_id: str, targets: list[tuple[int, dict[str, str]]], field: str = ""
@@ -1594,6 +1636,7 @@ class Service:
         await self._write_points(rest)
 
     async def _write_points(self, points: list[Point]) -> None:
+        self.influx.touch_points(points)
         for i in range(0, len(points), WRITE_BATCH):
             await self.influx.write([to_line(p) for p in points[i : i + WRITE_BATCH]])
 
@@ -1635,13 +1678,14 @@ class Service:
 
     # --- numbers of texts -------------------------------------------------
 
-    def _mapped(self, entity_id: str) -> dict[str, float]:
-        if self.settings.rules(entity_id).store == STORE_TEXT:
+    def mapped(self, entity_id: str) -> dict[str, float]:
+        """Numbers that stored texts should have."""
+        if self.settings.rules(entity_id).store in (STORE_TEXT, STORE_TIME):
             return {}
         numbers = self.settings.entities.get(entity_id, {}).get("numbers", {})
         return {text: n for text, n in numbers.items() if n is not None}
 
-    async def _differing(self, name: str, numbers: dict[str, float]) -> int:
+    async def differing(self, name: str, numbers: dict[str, float]) -> int:
         """Stored texts with another number than the present one."""
         types = await self.influx.fields(name)
         if types.get(FIELD_STATE) != "string":
@@ -1658,35 +1702,15 @@ class Service:
         """How many stored values have another number than their text has now."""
         self.require_known(entity_id)
         name = self.settings.measurement(entity_id)
-        return {"count": await self._differing(name, self._mapped(entity_id))}
+        if self.settings.rules(entity_id).store == STORE_TIME:
+            return {"count": await self.care.undated(name)}
+        return {"count": await self.differing(name, self.mapped(entity_id))}
 
     async def rewrite_numbers(self, entity_id: str) -> dict[str, Any]:
         """Give stored texts their present number, a copy is kept for undo."""
         self.require_known(entity_id)
-        name = self.settings.measurement(entity_id)
         async with self._editing():
-            copy = self.journal.begin(name, "numbers")
-            changed: list[Point] = []
-            try:
-                for text, number in self._mapped(entity_id).items():
-                    condition = f" AND {ident(FIELD_STATE)} = {quoted(text)}"
-                    async for points in self.influx.iter_points(
-                        name, 0, time.time_ns(), condition
-                    ):
-                        found = [p for p in points if p.fields.get(FIELD_VALUE) != number]
-                        copy.add(found)
-                        changed += [
-                            replace(p, fields={FIELD_VALUE: float(number)}) for p in found
-                        ]
-            except BaseException:
-                copy.abort()
-                raise
-            if not changed:
-                copy.abort()
-                return {"count": 0}
-            copy.commit()
-            await self._write_points(changed)
-        return {"count": len(changed)}
+            return {"count": await self.care.remap(entity_id)}
 
     def _proposed(self, entity_id: str) -> dict[str, float | None] | None:
         """Numbers as they would be assigned today, None if nothing changes."""

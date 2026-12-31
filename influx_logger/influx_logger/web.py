@@ -280,6 +280,18 @@ async def _measurements(request: web.Request) -> web.Response:
     return _json(await request.app[SERVICE].care.measurements())
 
 
+@routes.post("/api/measurements/keep")
+async def _keep(request: web.Request) -> web.Response:
+    data = await request.json()
+    request.app[SERVICE].care.keep(str(data["name"]), bool(data["on"]))
+    return _json()
+
+
+@routes.post("/api/compare")
+async def _compare(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].care.compare(await request.json()))
+
+
 @routes.get("/api/statistics")
 async def _statistics(request: web.Request) -> web.Response:
     return _json(await request.app[SERVICE].care.statistics())

@@ -173,3 +173,41 @@ def test_files_of_version_0_3_0(tmp_path):
     found = journal.get(number)
     assert [x["id"] for x in journal.everything()] == [number]
     assert [(p.ts, p.fields) for p in journal.points(found)] == [(5, {"value": 20})]
+
+
+def test_copy_forgets_what_is_not_needed(tmp_path):
+    journal = Journal(tmp_path)
+    copy = journal.begin("m", "condense")
+    first, second, third = (
+        [Point("m", {}, {"value": float(n)}, 100 * n + i) for i in range(1, 4)]
+        for n in range(3)
+    )
+    copy.mark()
+    copy.add(first)
+    copy.secure(0, 99)
+    copy.mark()
+    copy.add(second)
+    copy.rollback()
+    copy.mark()
+    copy.add(third)
+    copy.secure(200, 299)
+    entry = copy.commit()
+    assert Journal(tmp_path).points(entry) == first + third
+    assert (entry.count, entry.start, entry.end) == (6, 1, 203)
+    assert entry.ranges == [[0, 99], [200, 299]]
+
+
+def test_neighbouring_ranges_become_one(tmp_path):
+    copy = Journal(tmp_path).begin("m", "map")
+    for i in range(3):
+        copy.add([Point("m", {}, {"value": 1.0}, i * 10 + 1)])
+        copy.secure(i * 10, i * 10 + 9, joined=i == 1)
+    assert copy.commit().ranges == [[0, 19], [20, 29]]
+
+
+def test_protected_measurements_are_stored(tmp_path):
+    settings = Settings(tmp_path / "settings.json")
+    assert settings.keep == []
+    settings.keep = ["forecast"]
+    settings.save()
+    assert Settings(tmp_path / "settings.json").keep == ["forecast"]

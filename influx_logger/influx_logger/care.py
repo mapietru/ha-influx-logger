@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import logging
 from pathlib import Path
@@ -17,10 +18,11 @@ import time
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .condense import CARRY_NS, SLOTS, Condenser
+from .condense import CARRY_NS, DISTANCES, SLOTS, Condenser, Thinner
 from .errors import NotPossible
 from .guard import is_counter
 from .influx_v1 import InfluxError, InfluxUnreachable, InfluxV1, ident
+from .influx_v1 import text as quoted
 from .journal import Entry, JournalWriter
 from .lineproto import Point, single_line, to_line
 from .rules import (
@@ -33,11 +35,14 @@ from .rules import (
     NO_VALUE_STATES,
     SECOND,
     STORE_BOOL,
+    STORE_TIME,
+    StateNumbers,
     build_tags,
     entity_kind,
     pair_number,
+    unix_time,
 )
-from .settings import InvalidSettings
+from .settings import InvalidSettings, clean_numbers
 from .sources import (
     HOUR_NS,
     CsvFile,
@@ -75,6 +80,53 @@ UPLOAD_LIMIT = 500_000_000
 # Condensing by rule: at night, in whole weeks (younger values day by day)
 RULE_HOURS = range(2, 6)
 FACTORS = (1000, 100, 60, 3.6, 10)
+# Values that are read to estimate how many equal ones can go
+SAMPLE = 5000
+SAMPLES_AT = (0.1, 0.5, 0.95)
+# Different texts that can get a number at once
+TEXTS = 100
+# Slots of a comparison, a value counts until the next one but not for ever
+COMPARE_SLOTS = 500
+COMPARE_CARRY_NS = 24 * HOUR_NS
+
+
+def best_fit(pairs: list[tuple[float, float]]) -> dict[str, float] | None:
+    """Factor and offset that turn the second value into the first one.
+
+    None if there is nothing to improve or the curves are not related.
+    """
+    if len(pairs) < 10:
+        return None
+    middle_a = sum(a for a, _ in pairs) / len(pairs)
+    middle_b = sum(b for _, b in pairs) / len(pairs)
+    spread = sum((b - middle_b) ** 2 for _, b in pairs)
+    both = sum((a - middle_a) * (b - middle_b) for a, b in pairs)
+    total = sum((a - middle_a) ** 2 for a, _ in pairs)
+    if spread <= 0 or total <= 0 or both * both < 0.5 * spread * total:
+        return None
+
+    def off(factor: float, offset: float) -> float:
+        return sum(abs(a - b * factor - offset) for a, b in pairs) / len(pairs)
+
+    factor = both / spread
+    exact = (factor, middle_a - factor * middle_b)
+    best = off(*exact)
+    size = sum(abs(a - middle_a) for a, _ in pairs) / len(pairs)
+    # A simple pair that is nearly as good is most likely the real one
+    simple = [(1.0, middle_a - middle_b)]
+    simple += [(float(f), 0.0) for x in FACTORS for f in (x, 1 / x)]
+    simple += [(sum(a * b for a, b in pairs) / sum(b * b for _, b in pairs), 0.0)]
+    chosen = min(simple, key=lambda x: off(*x))
+    if off(*chosen) > max(best * 1.1, 0.002 * size):
+        chosen = exact
+    now, then = off(1, 0), off(*chosen)
+    if now <= 0.005 * size or then > 0.8 * now:
+        return None
+    return {
+        "factor": float(f"{chosen[0]:.6g}"),
+        "offset": float(f"{chosen[1]:.6g}"),
+        "off": then,
+    }
 
 
 @dataclass(slots=True)
@@ -90,6 +142,25 @@ class Job:
     error: str = ""
     # Entry of the log, for undo
     entry: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _Condensing:
+    """What to condense and how."""
+
+    entities: list[str]
+    days: int
+    # Length of a slot, or longest distance between equal values
+    seconds: int
+    end: int
+    # Leave out equal values instead of calculating means
+    equal: bool
+
+    @property
+    def note(self) -> str:
+        """Text for the log."""
+        length = _length(self.seconds)
+        return f"gleiche Werte, Abstand {length}" if self.equal else f"auf {length}"
 
 
 class Cancelled(Exception):
@@ -110,6 +181,13 @@ def _amount_of(count: int) -> str:
 
 def _shrunk(before: int, after: int) -> str:
     return f"Aus {_amount_of(before)} wurden " + f"{after:,}.".replace(",", ".")
+
+
+def _length(seconds: int) -> str:
+    for size, unit in ((86_400, "Tag"), (3600, "h"), (60, "min")):
+        if seconds % size == 0:
+            return f"{seconds // size} {unit}"
+    return f"{seconds} s"
 
 
 def _integer(data: dict[str, Any], key: str) -> int:
@@ -164,6 +242,7 @@ class Care:
             "outliers": self._preview_outliers,
             "change": self._preview_change,
             "drop": self._preview_drop,
+            "map": self._preview_map,
         }
         return await previews[data["kind"]](data)
 
@@ -175,6 +254,7 @@ class Care:
             "outliers": ("Ausreißer entfernen", self._run_outliers),
             "change": ("Werte ändern", self._run_change),
             "drop": ("Messreihen löschen", self._run_drop),
+            "map": ("Zahlen zu Texten", self._run_map),
             "undo": ("Rückgängig machen", self._run_undo),
             "rules": ("Verdichten nach Regel", self._run_rules),
         }
@@ -226,6 +306,7 @@ class Care:
         return await call(*args)
 
     async def _write(self, points: list[Point]) -> None:
+        self._influx.touch_points(points)
         for i in range(0, len(points), BATCH):
             lines = [to_line(point) for point in points[i : i + BATCH]]
             await self._try(self._influx.write, lines)
@@ -739,32 +820,59 @@ class Care:
     def _condensable(self) -> list[str]:
         return [x for x in sorted(self._service.loggers) if self._is_number(x)]
 
-    def _plan_condense(self, data: dict[str, Any]) -> tuple[list[str], int, int, int]:
+    def _end(self, days: int, seconds: int) -> int:
+        slot = seconds * SECOND
+        return (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS // slot * slot
+
+    def _plan_condense(self, data: dict[str, Any]) -> _Condensing:
         days, seconds = _integer(data, "days"), _integer(data, "seconds")
-        if seconds not in SLOTS or not 1 <= days <= 3650:
+        method = data.get("method") or "mean"
+        if (
+            method not in ("mean", "equal")
+            or seconds not in (DISTANCES if method == "equal" else SLOTS)
+            or not 1 <= days <= 3650
+        ):
             raise InvalidSettings("Unbekannte Auswahl.")
         entity_id = str(data.get("entity") or "")
         if entity_id:
             self._service.require_known(entity_id)
-            if not self._is_number(entity_id):
+            if method == "mean" and not self._is_number(entity_id):
                 raise NotPossible(
-                    "Nur Messwerte und Zähler lassen sich verdichten, Texte und"
-                    " Schalter bleiben unverändert."
+                    "Einen Mittelwert gibt es nur bei Messwerten und Zählern."
+                    " Bei Texten und Schaltern hilft „Gleiche Werte entfernen“."
                 )
-        slot = seconds * SECOND
-        end = (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS // slot * slot
-        return [entity_id] if entity_id else self._condensable(), days, seconds, end
+            entities = [entity_id]
+        elif method == "equal":
+            entities = sorted(self._service.loggers)
+        else:
+            entities = self._condensable()
+        end = self._end(days, seconds)
+        return _Condensing(entities, days, seconds, end, method == "equal")
+
+    def _reducer(self, entity_id: str, plan: _Condensing) -> Condenser | Thinner:
+        if plan.equal:
+            return Thinner(plan.seconds)
+        return Condenser(plan.seconds, self._is_total(entity_id))
 
     async def _preview_condense(self, data: dict[str, Any]) -> dict[str, Any]:
-        entities, _, seconds, end = self._plan_condense(data)
+        plan = self._plan_condense(data)
         before = after = 0
         affected = []
-        for entity_id in entities:
+        estimated = False
+        for entity_id in plan.entities:
             name = self._service.settings.measurement(entity_id)
-            old = await self._influx.count_field(name, FIELD_VALUE, f"time < {end}")
+            if plan.equal:
+                old, new, exact = await self._equal_values(name, plan)
+                estimated |= not exact
+            else:
+                old = await self._influx.count_field(
+                    name, FIELD_VALUE, f"time < {plan.end}"
+                )
+                new = old and await self._influx.slot_count(
+                    name, FIELD_VALUE, 0, plan.end - 1, plan.seconds
+                )
             if not old:
                 continue
-            new = await self._influx.slot_count(name, FIELD_VALUE, 0, end - 1, seconds)
             before += old
             after += new
             if old > new:
@@ -772,30 +880,59 @@ class Care:
         result = {
             "before": before,
             "after": after,
-            "entities": len(entities),
+            "estimated": estimated,
+            "entities": len(plan.entities),
             "affected": sorted(affected, key=lambda x: x["after"] - x["before"]),
             "charts": [],
         }
         if affected:
-            result |= await self._example(result["affected"][0]["id"], seconds, end)
+            result |= await self._example(result["affected"][0]["id"], plan)
         return result
 
-    async def _example(self, entity_id: str, seconds: int, end: int) -> dict[str, Any]:
+    async def _equal_values(self, name: str, plan: _Condensing) -> tuple[int, int, bool]:
+        """Number of points before and after, from samples if there are many."""
+        types = await self._influx.fields(name)
+        names = [x for x in MAIN if x in types]
+        old = await self._influx.count(name, names, 0, plan.end - 1) if names else 0
+        if not old:
+            return 0, 0, True
+        first = await self._influx.neighbour(name, 0, before=False) or 0
+        last = await self._influx.neighbour(name, plan.end, before=True) or first
+        single = len(plan.entities) == 1
+        size = SAMPLE if single else SAMPLE // 5
+        read = kept = 0
+        exact = old <= size
+        for share in (0,) if exact else SAMPLES_AT if single else SAMPLES_AT[1:]:
+            thinner = Thinner(plan.seconds)
+            begin = first + int((last - first) * share)
+            async for points in self._influx.iter_points(name, begin, last):
+                thinner.add(points)
+                if thinner.before >= size and not exact:
+                    break
+            read += thinner.before
+            kept += len(thinner.take())
+        if exact:
+            return read, kept, True
+        return old, min(old, max(1, round(old * kept / read))) if read else old, False
+
+    async def _example(self, entity_id: str, plan: _Condensing) -> dict[str, Any]:
         """The newest hours that would be condensed, before and after."""
         name = self._service.settings.measurement(entity_id)
-        last = await self._influx.neighbour(name, end, before=True) or end
-        slot = seconds * SECOND
+        last = await self._influx.neighbour(name, plan.end, before=True) or plan.end
+        slot = plan.seconds * SECOND
         start = (last - 36 * slot) // slot * slot
-        points = await self._influx.points(name, start, end - 1, 20_000)
-        condenser = Condenser(seconds, self._is_total(entity_id))
-        condenser.add(points)
-        condensed = condenser.take()
+        points = await self._influx.points(name, start, plan.end - 1, 20_000)
+        reducer = self._reducer(entity_id, plan)
+        reducer.add(points)
         charts = [
             {
                 "name": title,
-                "points": [(p.ts, p.fields.get(FIELD_VALUE)) for p in found],
+                "points": [
+                    (p.ts, p.fields.get(FIELD_VALUE, p.fields.get(FIELD_BOOL)))
+                    for p in found
+                ],
             }
-            for title, found in (("vorher", points), ("danach", condensed))
+            for title, found in (("vorher", points), ("danach", reducer.take()))
         ]
         return {
             "example": entity_id,
@@ -805,14 +942,14 @@ class Care:
         }
 
     async def _run_condense(self, job: Job, data: dict[str, Any]) -> str:
-        entities, days, seconds, end = self._plan_condense(data)
+        plan = self._plan_condense(data)
         group = f"condense-{time.time_ns()}"
-        job.total = len(entities)
+        job.total = len(plan.entities)
         before = after = 0
         done: list[Entry] = []
         try:
-            for entity_id in entities:
-                old, new, entry = await self._condense(entity_id, 0, end, seconds, group)
+            for entity_id in plan.entities:
+                old, new, entry = await self._condense(entity_id, 0, plan, group)
                 before, after = before + old, after + new
                 done += [entry] if entry else []
                 job.done += 1
@@ -824,9 +961,14 @@ class Care:
             raise
         job.entry = done[0].id if done else ""
         if data.get("rule"):
-            for entity_id in entities:
+            for entity_id in plan.entities:
                 record = self._service.settings.entity(entity_id)
-                record["condense"] = {"days": days, "seconds": seconds, "done": end}
+                record["condense"] = {
+                    "days": plan.days,
+                    "seconds": plan.seconds,
+                    "done": plan.end,
+                    "method": "equal" if plan.equal else "mean",
+                }
             self._service.settings.save()
         if not done:
             return "Es gab noch nichts zu verdichten." + (
@@ -835,19 +977,21 @@ class Care:
         return _shrunk(before, after)
 
     async def _condense(
-        self, entity_id: str, start: int, end: int, seconds: int, group: str
+        self, entity_id: str, start: int, plan: _Condensing, group: str
     ) -> tuple[int, int, Entry | None]:
         """Condense one measurement week by week."""
-        influx = self._influx
+        influx, end, seconds = self._influx, plan.end, plan.seconds
         name = self._service.settings.measurement(entity_id)
         slot = seconds * SECOND
         first = await self._try(influx.neighbour, name, start, False)
         if first is None or first >= end:
             return 0, 0, None
-        condenser = Condenser(seconds, self._is_total(entity_id))
-        copy = self._service.journal.begin(
-            name, "condense", group=group, note=f"auf {seconds // 60} min"
-        )
+        names = [FIELD_VALUE]
+        if plan.equal:
+            types = await self._try(influx.fields, name)
+            names = [x for x in MAIN if x in types] or [FIELD_VALUE]
+        reducer = self._reducer(entity_id, plan)
+        copy = self._service.journal.begin(name, "condense", group=group, note=plan.note)
         begin = max(start, first // slot * slot)
         before = after = 0
         error: BaseException | None = None
@@ -855,8 +999,7 @@ class Care:
             while begin < end:
                 self._check()
                 until = min((begin // WEEK_NS + 1) * WEEK_NS, end)
-                span = f"time >= {begin} AND time < {until}"
-                old = await self._try(influx.count_field, name, FIELD_VALUE, span)
+                old = await self._try(influx.count, name, names, begin, until - 1)
                 if not old:
                     # Jump over long times without any value
                     following = await self._try(influx.neighbour, name, until, False)
@@ -864,15 +1007,18 @@ class Care:
                         break
                     begin = max(until, following // WEEK_NS * WEEK_NS)
                     continue
-                new = await self._try(
-                    influx.slot_count, name, FIELD_VALUE, begin, until - 1, seconds
-                )
-                if old == new:
-                    condenser.remember(
+                if (
+                    isinstance(reducer, Condenser)
+                    and await self._try(
+                        influx.slot_count, name, FIELD_VALUE, begin, until - 1, seconds
+                    )
+                    == old
+                ):
+                    reducer.remember(
                         await self._try(influx.points, name, until - CARRY_NS, until - 1)
                     )
                 else:
-                    old, new = await self._condense_week(copy, condenser, begin, until)
+                    old, new = await self._condense_week(copy, reducer, begin, until)
                     before, after = before + old, after + new
                 begin = until
         except BaseException as err:
@@ -887,20 +1033,23 @@ class Care:
         return before, after, copy.entry if copy.entry.ranges else None
 
     async def _condense_week(
-        self, copy: JournalWriter, condenser: Condenser, start: int, end: int
+        self, copy: JournalWriter, reducer: Condenser | Thinner, start: int, end: int
     ) -> tuple[int, int]:
         influx, name = self._influx, copy.entry.measurement
         self._space()
+        await asyncio.to_thread(copy.mark)
         async for points in influx.iter_points(name, start, end - 1):
             self._check()
             await asyncio.to_thread(copy.add, points)
-            condenser.add(points)
-        before = condenser.before
-        result = condenser.take()
+            reducer.add(points)
+        before = reducer.before
+        result = reducer.take()
         if len(result) < before:
             await asyncio.to_thread(copy.secure, start, end - 1)
             await self._try(influx.delete_range, name, start, end - 1)
             await self._write(result)
+        else:
+            await asyncio.to_thread(copy.rollback)
         return before, len(result)
 
     def condense_rules(self) -> list[dict[str, Any]]:
@@ -924,13 +1073,12 @@ class Care:
         job.total = len(rules)
         before = after = 0
         for rule in rules:
-            days, seconds, start = rule["days"], rule["seconds"], rule["done"]
-            slot = seconds * SECOND
-            end = (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS // slot * slot
+            days, start = rule["days"], rule["done"]
+            equal = rule.get("method") == "equal"
+            end = self._end(days, rule["seconds"])
             if end - start >= (WEEK_NS if days >= 30 else DAY_NS):
-                old, new, entry = await self._condense(
-                    rule["id"], start, end, seconds, group
-                )
+                plan = _Condensing([rule["id"]], days, rule["seconds"], end, equal)
+                old, new, entry = await self._condense(rule["id"], start, plan, group)
                 before, after = before + old, after + new
                 job.entry = entry.id if entry else job.entry
                 record = self._service.settings.entity(rule["id"])
@@ -1140,22 +1288,44 @@ class Care:
             job.entry = entry.id
             return f"{_amount(entry.count)} gelöscht."
         change = self._changer(data, action, field)
-        copy = self._service.journal.begin(name, "change")
-        job.entry = copy.entry.id
+        count = await self._rewrite(job, name, "change", change, start, end)
+        if not count:
+            raise NotPossible("In diesem Zeitraum gibt es keine passenden Werte.")
+        return f"{_amount(count)} geändert."
+
+    async def _rewrite(
+        self,
+        job: Job | None,
+        name: str,
+        action: str,
+        change: Callable[[Point], Point | None],
+        start: int,
+        end: int,
+    ) -> int:
+        """Write points again with other fields, in portions and with a copy."""
+        copy = self._service.journal.begin(name, action)
+        if job:
+            job.entry = copy.entry.id
         error: BaseException | None = None
         count = 0
+        joined = False
         try:
             async for points in self._influx.iter_points(name, start, end):
                 self._check()
                 changed = [x for x in map(change, points) if x]
                 if not changed:
+                    joined = False
                     continue
                 self._space()
                 await asyncio.to_thread(copy.add, points)
-                copy.secure(points[0].ts, points[-1].ts)
+                await asyncio.to_thread(
+                    copy.secure, points[0].ts, points[-1].ts, joined=joined
+                )
+                joined = True
                 await self._write(changed)
                 count += len(changed)
-                job.done += len(changed)
+                if job:
+                    job.done += len(changed)
             copy.entry.count = count
         except BaseException as err:
             error = err
@@ -1165,9 +1335,177 @@ class Care:
                 await self._finish(copy, error)
             else:
                 copy.abort()
-        if not count:
-            raise NotPossible("In diesem Zeitraum gibt es keine passenden Werte.")
-        return f"{_amount(count)} geändert."
+        if not count and job:
+            job.entry = ""
+        return count
+
+    # --- numbers of texts ---------------------------------------------------
+
+    def _dated(self, entity_id: str) -> bool:
+        return self._service.settings.rules(entity_id).store == STORE_TIME
+
+    async def undated(self, name: str) -> int:
+        """Stored dates without their Unix time."""
+        types = await self._influx.fields(name)
+        if types.get(FIELD_STATE) != "string":
+            return 0
+        both = f"{ident(FIELD_STATE)} =~ /^[0-9]{{4}}-[0-9][0-9]-[0-9][0-9]/"
+        dates = await self._influx.count_field(name, FIELD_STATE, both)
+        done = await self._influx.count_field(name, FIELD_VALUE, both)
+        return max(0, dates - done)
+
+    async def _preview_map(self, data: dict[str, Any]) -> dict[str, Any]:
+        """All texts of a measurement with their numbers."""
+        entity_id = str(data["entity"])
+        self._service.require_known(entity_id)
+        name = self._service.settings.measurement(entity_id)
+        if self._dated(entity_id):
+            return {"dates": True, "count": await self.undated(name), "texts": []}
+        types = await self._influx.fields(name)
+        if types.get(FIELD_STATE) != "string":
+            raise NotPossible("In dieser Messreihe stehen keine Texte.")
+        texts = await self._influx.texts(name, FIELD_STATE, TEXTS + 1)
+        chosen = clean_numbers(data.get("numbers") or {})
+        # On a copy, a preview must not assign any numbers
+        record = deepcopy(self._service.settings.entities.get(entity_id, {}))
+        numbers = StateNumbers(record)
+        domain, attributes = entity_id.partition(".")[0], self._attributes(entity_id)
+        rows = []
+        for text in texts[:TEXTS]:
+            number = (
+                chosen[text] if text in chosen else numbers.get(text, domain, attributes)
+            )
+            condition = f"{ident(FIELD_STATE)} = {quoted(text)}"
+            rows.append(
+                {
+                    "text": text,
+                    "number": number,
+                    "count": await self._influx.count_field(name, FIELD_STATE, condition),
+                    "wrong": 0
+                    if number is None
+                    else await self._service.differing(name, {text: number}),
+                }
+            )
+        return {
+            "dates": False,
+            "texts": sorted(rows, key=lambda x: -x["count"]),
+            "more": len(texts) > TEXTS,
+            "count": sum(row["wrong"] for row in rows),
+        }
+
+    async def _run_map(self, job: Job, data: dict[str, Any]) -> str:
+        entity_id = str(data["entity"])
+        self._service.require_known(entity_id)
+        if not self._dated(entity_id) and (
+            chosen := clean_numbers(data.get("numbers") or {})
+        ):
+            # New values get the same numbers as the stored ones
+            self._service.set_numbers(entity_id, chosen)
+        name = self._service.settings.measurement(entity_id)
+        types = await self._influx.fields(name)
+        if types.get(FIELD_STATE) == "string":
+            job.total = (await self._preview_map(data))["count"]
+        count = await self.remap(entity_id, job)
+        return f"{_amount(count)} mit neuer Zahl." if count else "Alle Zahlen passen."
+
+    async def remap(self, entity_id: str, job: Job | None = None) -> int:
+        """Give all stored texts the number they would get today."""
+        name = self._service.settings.measurement(entity_id)
+        dated = self._dated(entity_id)
+        numbers = self._service.mapped(entity_id)
+        if not dated and not await self._service.differing(name, numbers):
+            return 0
+
+        def change(point: Point) -> Point | None:
+            text = point.fields.get(FIELD_STATE)
+            if not isinstance(text, str):
+                return None
+            number = unix_time(text) if dated else numbers.get(text)
+            if number is None or point.fields.get(FIELD_VALUE) == number:
+                return None
+            if FIELD_VALUE in point.int_fields and number != int(number):
+                raise NotPossible("Hier gehen in InfluxDB nur ganze Zahlen.")
+            return replace(point, fields={FIELD_VALUE: float(number)})
+
+        return await self._rewrite(job, name, "map", change, 0, time.time_ns())
+
+    # --- compare --------------------------------------------------------------
+
+    async def compare(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Two curves, their difference and the factor that fits best."""
+        entity_id = str(data["entity"])
+        self._service.require_known(entity_id)
+        start = _integer(data, "from") * 1_000_000
+        end = _integer(data, "to") * 1_000_000 + 999_999
+        if end <= start:
+            raise InvalidSettings("„Von“ liegt nach „Bis“.")
+        own = DatabaseSource(
+            self._influx,
+            self._service.settings.measurement(entity_id),
+            str(data.get("field") or ""),
+        )
+        if other_id := str(data.get("other") or ""):
+            self._service.require_known(other_id)
+            other = DatabaseSource(
+                self._influx, self._service.settings.measurement(other_id), ""
+            )
+        else:
+            name = str(data.get("measurement") or "").strip()
+            if not name:
+                raise SourceError("Bitte wählen, womit verglichen wird.")
+            other = DatabaseSource(
+                self._client(data.get("connection") or {}),
+                name,
+                str(data.get("source_field") or ""),
+            )
+        seconds = max(10, -(-(end - start) // COMPARE_SLOTS // SECOND))
+        charts, slots = [], []
+        for source, title in ((own, "Diese"), (other, "Vergleich")):
+            await source.open()
+            if source.types.get(source.names[0]) not in ("float", "integer"):
+                raise SourceError("Vergleichen geht nur mit Zahlen.")
+            found = await source.influx.summary(
+                source.measurement, source.names[:1], start, end
+            )
+            charts.append({"name": title, "points": found["chart"]})
+            slots.append(await self._filled(source, start, end, seconds))
+        ours, theirs = slots
+        pairs = [(ts, ours[ts], theirs[ts]) for ts in sorted(ours.keys() & theirs.keys())]
+        result: dict[str, Any] = {
+            "from": start // 1_000_000,
+            "to": end // 1_000_000,
+            "charts": self._charts(charts),
+            "slot": seconds,
+            "count": len(pairs),
+            "difference": [(ts // 1_000_000, a - b) for ts, a, b in pairs],
+        }
+        if pairs:
+            worst = max(pairs, key=lambda x: abs(x[1] - x[2]))
+            result |= {
+                "mean": sum(a - b for _, a, b in pairs) / len(pairs),
+                "off": sum(abs(a - b) for _, a, b in pairs) / len(pairs),
+                "worst": worst[1] - worst[2],
+                "worst_at": worst[0] // 1_000_000,
+                "fit": best_fit([(a, b) for _, a, b in pairs]),
+            }
+        return result
+
+    async def _filled(
+        self, source: DatabaseSource, start: int, end: int, seconds: int
+    ) -> dict[int, float]:
+        """Means per slot, a slot without a value has the last one."""
+        influx, name, key = source.influx, source.measurement, source.names[0]
+        found = await influx.means_and_last(name, key, start, end, seconds)
+        slot = seconds * SECOND
+        result: dict[int, float] = {}
+        last, seen = await influx.number_before(name, start, key), start
+        for ts in range(start // slot * slot, end + 1, slot):
+            if ts in found:
+                result[ts], last = found[ts]
+                seen = ts
+            elif last is not None and ts - seen <= COMPARE_CARRY_NS:
+                result[ts] = last
+        return result
 
     # --- delete measurements ----------------------------------------------
 
@@ -1177,16 +1515,31 @@ class Care:
         newest = await self._influx.newest()
         return sorted(
             (
-                {"name": name, "last": str(ts), "entity": writers.get(name)}
+                {
+                    "name": name,
+                    "last": str(ts),
+                    "entity": writers.get(name),
+                    "keep": name in self._service.settings.keep,
+                }
                 for name, ts in newest.items()
             ),
             key=lambda x: (x["entity"] is not None, x["name"]),
         )
 
+    def keep(self, name: str, on: bool) -> None:
+        """Protect a measurement that somebody else writes."""
+        settings = self._service.settings
+        settings.keep = sorted(
+            {*settings.keep, name} if on else {*settings.keep} - {name}
+        )
+        settings.save()
+
     async def _plan_drop(self, data: dict[str, Any]) -> list[tuple[str, int]]:
         names = list(dict.fromkeys(str(x) for x in data["names"]))
         if not names:
             raise NotPossible("Es ist keine Messreihe ausgewählt.")
+        if kept := [name for name in names if name in self._service.settings.keep]:
+            raise NotPossible(f"{kept[0]} ist mit „Behalten“ geschützt.")
         plan = []
         for name in names:
             types = await self._influx.fields(name)

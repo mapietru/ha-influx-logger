@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime
 import math
 import re
 from typing import Any
@@ -38,7 +39,9 @@ STORE_AUTO = "auto"
 STORE_NUMBER = "number"
 STORE_TEXT = "text"
 STORE_BOOL = "bool"
-STORES = (STORE_AUTO, STORE_NUMBER, STORE_TEXT, STORE_BOOL)
+# A date as text, and as Unix time in milliseconds for Grafana
+STORE_TIME = "time"
+STORES = (STORE_AUTO, STORE_NUMBER, STORE_TEXT, STORE_BOOL, STORE_TIME)
 
 NO_VALUE_STATES = {"", "unknown", "unavailable"}
 TAG_ATTRIBUTES = ("friendly_name", "device_name")
@@ -96,6 +99,7 @@ FREE_TEXT_DOMAINS = {
     "input_button", "input_datetime", "input_text", "notify", "scene", "stt",
     "text", "time", "tts",
 }  # fmt: skip
+_DATE = re.compile(r"^\d{4}-\d\d-\d\d")
 _LOOKS_LIKE_TIME = re.compile(r"^\d{4}-\d\d-\d\d|^\d{1,2}:\d\d")
 # Same expressions as HA's integration, "231 V" is stored as text and number
 _DIGIT_TAIL = re.compile(r"^[^\.]*\d+\.?\d+[^\.]*$")
@@ -264,6 +268,16 @@ class StateNumbers:
         return float(self.known[text])
 
 
+def unix_time(text: str) -> float | None:
+    """Milliseconds of a date with or without a time, local if nothing else is said."""
+    if not _DATE.match(text):
+        return None
+    try:
+        return float(round(datetime.fromisoformat(text).timestamp() * 1000))
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def state_fields(
     state: str, rules: Rules, kind: str, number_of: Callable[[str], float | None]
 ) -> tuple[dict[str, FieldValue], float | None]:
@@ -286,6 +300,8 @@ def state_fields(
     if store == STORE_BOOL and (known := pair_number(state)) is not None:
         return {FIELD_BOOL: bool(known)}, None
     mapped = None
+    if store == STORE_TIME:
+        mapped = unix_time(text)
     if store in (STORE_AUTO, STORE_NUMBER):
         mapped = number_of(text)
     if store in (STORE_TEXT, STORE_BOOL) or mapped is None:
@@ -514,8 +530,7 @@ class EntityLogger:
             return points
         points += self._flush_blocked(now)
         if (
-            self.rules.mode != MODE_CHANGES
-            or not self.rules.repeat_min
+            not self.rules.repeat_min
             or self.paused
             or self.current is None
             or self.last is None
@@ -589,17 +604,26 @@ class EntityLogger:
         ):
             base = self.skipped
             points.append(self._point(base))
-        hold = self.rules.hold_min
         if (
-            self.rules.mode == MODE_CHANGES
-            and hold
+            self.rules.hold_min
             and not was_paused
             and previous is not None
-            and reading.ts - base.ts >= hold * 60 * SECOND
+            and previous.fields != reading.fields
+            and reading.ts - base.ts >= self._quiet(reading, previous)
         ):
             held = replace(previous, ts=reading.ts - MILLISECOND, changed_by=None)
             points.append(self._point(held, repeated=True))
         return points
+
+    def _quiet(self, reading: _Reading, previous: _Reading) -> int:
+        """After this time without a point a change gets a step."""
+        if reading.number is None and any(
+            reading.fields.get(name) != previous.fields.get(name)
+            for name in (FIELD_VALUE, FIELD_BOOL)
+        ):
+            # There is nothing between two states, so it is never a slope
+            return 2 * MILLISECOND
+        return int((self.rules.hold_min or 0) * 60 * SECOND)
 
     def _point(self, reading: _Reading, repeated: bool = False) -> Point:
         values = dict(reading.fields)

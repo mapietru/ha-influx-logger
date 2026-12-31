@@ -150,9 +150,51 @@ def test_out_of_range_pauses_repetition():
 
 
 def test_hold_writes_old_value_right_before_change():
-    run = Run(hold_min=10).at(0.5, "off").at(5, "on").at(3600, "off")
+    run = Run(hold_min=10).at(0.5, 7).at(5, 8).at(3600, 9)
     before = (3600 * SECOND - MILLISECOND) / SECOND
-    assert run.out == [(0.5, 0), (5, 1), (before, 1, "r"), (3600, 0)]
+    assert run.out == [(0.5, 7), (5, 8), (before, 8, "r"), (3600, 9)]
+
+
+def before(second):
+    return (second * SECOND - MILLISECOND) / SECOND
+
+
+def test_states_always_get_a_step():
+    """Between on and off there is no slope, also after a few seconds."""
+    run = Run(hold_min=10).at(1, "off").at(5, "on").at(9, "off")
+    assert run.out == [(1, 0), (before(5), 0, "r"), (5, 1), (before(9), 1, "r"), (9, 0)]
+    # Switched off is switched off
+    assert Run(hold_min=0).at(1, "off").at(5, "on").out == [(1, 0), (5, 1)]
+    # A text without a number is not drawn as a line
+    assert Run(hold_min=10).at(1, "abc").at(5, "def").out == [(1, "abc"), (5, "def")]
+
+
+def test_changed_attribute_of_a_switch_is_no_step():
+    run = Run(hold_min=10, attributes=["a"]).at(1, "on", a=1).at(5, "on", a=2)
+    assert run.out == [(1, 1), (5, 1)]
+
+
+def test_step_and_repetition_with_every_value():
+    run = Run(mode="all", hold_min=10, repeat_min=20).at(0.5, 16).at(1800, 0)
+    assert run.out == [(0.5, 16), (before(1800), 16, "r"), (1800, 0)]
+    run.at(1810, 0).tick(3009, 3011)
+    assert run.out[3:] == [(1810, 0), (3010, 0, "r")]
+    # The same value received again needs no step
+    assert Run(mode="all", hold_min=10).at(1, 5).at(3600, 5).out == [(1, 5), (3600, 5)]
+
+
+def test_date_as_unix_time():
+    def fields(state, **rules):
+        logger = EntityLogger(E, E, Rules.merge(rules))
+        return logger.preview(Sample(SECOND, state))
+
+    text = "2026-12-31T17:00:00+00:00"
+    assert fields(text) == {"state": text}
+    assert fields(text, store="time") == {"state": text, "value": 1798736400000.0}
+    assert fields("2026-12-31", store="time")["value"] % 60_000 == 0
+    for other in ("idle", "2026-99-31", "12:30"):
+        assert fields(other, store="time") == {"state": other}
+    assert fields("20261231", store="time") == {"value": 20261231}
 
 
 def test_hold_not_after_unavailable():

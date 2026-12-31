@@ -19,7 +19,7 @@ _LOGGER = logging.getLogger(__name__)
 KEEP_DAYS = 30
 BATCH = 5000
 # Whole ranges are replaced, undoing means: put the saved range back
-RANGE_ACTIONS = ("condense", "import", "change", "drop")
+RANGE_ACTIONS = ("condense", "import", "change", "drop", "map")
 RUNNING = "running"
 INTERRUPTED = "interrupted"
 
@@ -94,15 +94,36 @@ class JournalWriter:
             entry.end = max(entry.end, point.ts)
         entry.count += len(points)
 
-    def secure(self, start: int, end: int) -> Entry:
+    def mark(self) -> None:
+        """Remember this place, for the case that the following is not needed."""
+        self._file.close()
+        entry = self._entry
+        self._mark = (self._path.stat().st_size, entry.start, entry.end, entry.count)
+        self._reopen()
+
+    def rollback(self) -> None:
+        """Forget what was added since the mark."""
+        self._file.close()
+        size, self._entry.start, self._entry.end, self._entry.count = self._mark
+        os.truncate(self._path, size)
+        self._reopen()
+
+    def _reopen(self) -> None:
+        self._file = gzip.open(self._path, "at", encoding="utf-8", compresslevel=3)  # noqa: SIM115
+
+    def secure(self, start: int, end: int, joined: bool = False) -> Entry:
         """Save what was added so far. Afterwards this range may be emptied.
 
         The copy stays open for further ranges, the entry survives a crash.
+        joined: nothing was left out since the range before.
         """
         self._file.flush()
         with open(self._path, "rb") as file:
             os.fsync(file.fileno())
-        self._entry.ranges.append([start, end])
+        if joined and self._entry.ranges:
+            self._entry.ranges[-1][1] = end
+        else:
+            self._entry.ranges.append([start, end])
         self.register()
         return self._entry
 
@@ -246,7 +267,8 @@ class Journal:
                 and entry.end >= start
                 and (not entry.whole or entry.action == "change")
             ):
-                times.update(point.ts for point in self.points(entry))
+                for batch in self.batches(entry):
+                    times.update(point.ts for point in batch if point.ts >= start)
         return times
 
     def remove(self, entry_id: str) -> None:

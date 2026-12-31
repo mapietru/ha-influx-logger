@@ -1,5 +1,5 @@
 name: Influx Logger
-version: "0.4.0"
+version: "0.5.0"
 slug: influx_logger
 description: Schreibt ausgewählte Entitäten nach InfluxDB 1.x, je Entität einstellbar
 url: https://github.com/mapietru/ha-influx-logger
@@ -17,6 +17,10 @@ panel_title: Influx Logger
 # Time to save the buffer when the app is stopped, the default is 10 seconds
 timeout: 30
 watchdog: tcp://[HOST]:[PORT:8099]
+# Copies for undo and remembered chart data are large and short-lived
+backup_exclude:
+  - undo/*
+  - overview/*
 # No options, everything is set in the app itself
 options: {}
 schema: {}

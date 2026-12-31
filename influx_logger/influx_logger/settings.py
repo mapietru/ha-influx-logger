@@ -10,7 +10,7 @@ from typing import Any
 
 from .guard import CHECKS
 from .influx_v1 import Connection
-from .rules import MODE_ALL, MODE_CHANGES, STORES, Rules, StateNumbers
+from .rules import MODE_ALL, MODE_CHANGES, STORE_TIME, STORES, Rules, StateNumbers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def clean_rules(data: dict[str, Any]) -> dict[str, Any]:
         result["mode"] = mode
     for name in ("store", "store_switch"):
         if (store := data.get(name)) is not None:
-            if store not in STORES:
+            if store not in STORES or (name, store) == ("store_switch", STORE_TIME):
                 raise InvalidSettings("Unbekannte Speicherart.")
             result[name] = store
     if (check := data.get("check")) is not None:
@@ -102,8 +102,10 @@ class Settings:
         self.label_id: str | None = None
         self.defaults: dict[str, Any] = {}
         # entity id -> {on, manual, reg_id, since, rules, measurement, renamed_from,
-        # numbers, seen, condense: {days, seconds, done}}
+        # numbers, seen, condense: {days, seconds, done, method}}
         self.entities: dict[str, dict[str, Any]] = {}
+        # Measurements of others that must never be offered for deletion
+        self.keep: list[str] = []
         if path.exists():
             self._load(json.loads(path.read_text("utf-8")))
 
@@ -113,6 +115,7 @@ class Settings:
         self.label_id = data.get("label_id")
         self.defaults = data.get("defaults", {})
         self.entities = data.get("entities", {})
+        self.keep = data.get("keep", [])
 
     def save(self) -> None:
         """Store atomically, readable for the app only (contains the password)."""
@@ -129,6 +132,7 @@ class Settings:
             "label_id": self.label_id,
             "defaults": self.defaults,
             "entities": self.entities,
+            "keep": self.keep,
         }
         temp = self._path.with_suffix(".tmp")
         handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

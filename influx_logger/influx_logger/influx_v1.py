@@ -13,6 +13,7 @@ from typing import Any
 import aiohttp
 
 from .lineproto import Point
+from .overview import HOUR, Bucket, Overview, merge
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +27,9 @@ DAY_NS = 86_400 * 1_000_000_000
 # Slots of a chart, larger ranges are reduced to the extremes of each slot
 CHART_WIDTH = 500
 TEXTS_PER_CHART = 30
+# A long range is read in parts, some of them at the same time
+PARTS = 24
+PARALLEL = 4
 
 _FIELD_ORDER = {"float": 0, "integer": 1, "string": 2, "boolean": 3}
 
@@ -74,9 +78,15 @@ def text(value: str) -> str:
 class InfluxV1:
     """Client for InfluxDB 1.x with user and password."""
 
-    def __init__(self, session: aiohttp.ClientSession, connection: Connection) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        connection: Connection,
+        overview: Overview | None = None,
+    ) -> None:
         self._session = session
         self.connection = connection
+        self.overview = overview
         self.version = ""
 
     async def _request(
@@ -114,6 +124,19 @@ class InfluxV1:
         if isinstance(body, dict) and body.get("error"):
             return str(body["error"])
         return f"HTTP {status}"
+
+    def touch(self, measurement: str, start: int = 0, end: int = 2**62) -> None:
+        """Stored values are about to change, forget what was remembered."""
+        if self.overview:
+            self.overview.touch(measurement, start, end)
+
+    def touch_points(self, points: list[Point]) -> None:
+        """Like touch, for points that are about to be written."""
+        times: dict[str, list[int]] = {}
+        for point in points:
+            times.setdefault(point.measurement, []).append(point.ts)
+        for name, found in times.items():
+            self.touch(name, min(found), max(found))
 
     async def write(self, lines: list[str]) -> None:
         """Write lines. InfluxRejected: all valid lines were stored anyway."""
@@ -212,10 +235,12 @@ class InfluxV1:
         series = results[0].get("series")
         return series[0]["values"][0][0] if series else None
 
-    async def number_before(self, measurement: str, ts: int) -> float | None:
+    async def number_before(
+        self, measurement: str, ts: int, name: str = "value"
+    ) -> float | None:
         """The number right before a moment."""
         results = await self.query(
-            f"SELECT {ident('value')} FROM {ident(measurement)} WHERE time < {int(ts)}"
+            f"SELECT {ident(name)} FROM {ident(measurement)} WHERE time < {int(ts)}"
             " ORDER BY time DESC LIMIT 1"
         )
         series = results[0].get("series")
@@ -262,7 +287,8 @@ class InfluxV1:
         over several fields, texts mostly have a number too.
         """
         result: dict[str, Any] = {"count": 0, "first": None, "last": None}
-        result |= {"min": None, "max": None, "chart": []}
+        result |= {"min": None, "max": None, "min_at": None, "max_at": None}
+        result["chart"] = []
         types = await self._field_types(measurement)
         known = [name for name in names if name in types]
         if not known:
@@ -270,18 +296,10 @@ class InfluxV1:
         where = f"FROM {ident(measurement)} WHERE {self._range(start, end)}"
         keys = ",".join(map(ident, known))
         numbers = [n for n in known if types[n] in ("float", "integer")]
-        statements = [
-            f"SELECT {keys} {where} ORDER BY time {order} LIMIT 1"
-            for order in ("ASC", "DESC")
-        ]
-        statements += [f"SELECT count({ident(name)}) {where}" for name in known]
-        if numbers:
-            key = ident(numbers[0])
-            statements.append(f"SELECT min({key}),max({key}) {where}")
-        rows = [
-            answer["series"][0]["values"][0] if answer.get("series") else None
-            for answer in await self.query(";".join(statements))
-        ]
+
+        async def rows(more: str) -> list[list[Any]]:
+            answer = await self.query(f"SELECT {keys} {where} {more}", patient=True)
+            return answer[0]["series"][0]["values"] if answer[0].get("series") else []
 
         def text_and_number(row: list[Any]) -> tuple[float | None, str | None]:
             number = text = None
@@ -292,42 +310,152 @@ class InfluxV1:
                     number = int(value) if isinstance(value, bool) else value
             return number, text
 
-        for key, row in (("first", rows[0]), ("last", rows[1])):
-            if row:
-                number, text = text_and_number(row[1:])
-                result[key] = {"t": row[0], "v": number, "s": text}
-        counts = {
-            name: rows[2 + i][1] if rows[2 + i] else 0 for i, name in enumerate(known)
-        }
-        texts = [name for name in known if types[name] == "string"]
-        with_text = sum(counts[name] for name in texts)
-        with_number = sum(counts[name] for name in known if name not in texts)
-        # Most texts have a number too and must not count twice
-        result["count"] = max(with_number, with_text)
-        if numbers and rows[-1]:
-            result["min"], result["max"] = rows[-1][1:]
-        if 0 < with_number + with_text <= 4 * CHART_WIDTH:
-            answer = await self.query(f"SELECT {keys} {where} ORDER BY time")
-            for row in answer[0]["series"][0]["values"]:
+        def shown(row: list[Any]) -> dict[str, Any]:
+            number, text = text_and_number(row[1:])
+            return {"t": row[0], "v": number, "s": text}
+
+        few = 4 * CHART_WIDTH
+        found = await rows(f"ORDER BY time LIMIT {few + 1}")
+        if not found:
+            return result
+        result["first"] = shown(found[0])
+        if len(found) <= few:
+            result["last"], result["count"] = shown(found[-1]), len(found)
+            if numbers:
+                at = known.index(numbers[0]) + 1
+                valid = [(row[at], row[0]) for row in found if row[at] is not None]
+                if valid:
+                    result["min"], result["min_at"] = min(valid)
+                    high = max(value for value, _ in valid)
+                    result["max"] = high
+                    result["max_at"] = next(ts for value, ts in valid if value == high)
+            for row in found:
                 number, text = text_and_number(row[1:])
                 # The text is the original, its number can have changed
                 result["chart"].append((row[0], number if text is None else text))
-            result["count"] = len(result["chart"])
             return result
+        last = (await rows("ORDER BY time DESC LIMIT 1"))[0]
+        result["last"] = shown(last)
+        # Empty time before and after would only cost resolution
+        start, end = found[0][0], last[0]
+        where = f"FROM {ident(measurement)} WHERE {self._range(start, end)}"
         slot = max(1, (end - start) // CHART_WIDTH)
+        others = [name for name in known if name not in numbers[:1]]
+        counts = {
+            name: await self.count_field(measurement, name, self._range(start, end))
+            for name in others
+        }
+        texts = [name for name in known if types[name] == "string"]
         for name in texts:
             if counts[name]:
                 result["chart"] += await self._text_chart(where, name, slot)
         taken = {point[0] // slot for point in result["chart"]}
-        for name in known:
+        for name in others:
             if name not in texts and counts[name]:
                 chart = await self._number_chart(where, name, types[name], slot)
                 result["chart"] += [p for p in chart if p[0] // slot not in taken]
+        if numbers:
+            name = numbers[0]
+            width, buckets = await self.buckets(measurement, name, start, end, slot)
+            counts[name] = sum(bucket[3] for bucket in buckets)
+            for time, low, high, _ in buckets:
+                if time // slot in taken:
+                    continue
+                result["chart"].append((time, low))
+                if high != low:
+                    result["chart"].append((time + width // 2, high))
+            if buckets:
+                extremes = (
+                    min(buckets, key=lambda x: x[1]),
+                    max(buckets, key=lambda x: x[2]),
+                )
+                for function, bucket in zip(("min", "max"), extremes, strict=True):
+                    span = self._range(
+                        max(start, bucket[0]), min(end, bucket[0] + width - 1)
+                    )
+                    answer = await self.query(
+                        f"SELECT {function}({ident(name)}) FROM {ident(measurement)}"
+                        f" WHERE {span}",
+                        patient=True,
+                    )
+                    if series := answer[0].get("series"):
+                        at, value = series[0]["values"][0]
+                        result[function], result[f"{function}_at"] = value, at
+        with_text = sum(counts[name] for name in texts)
+        with_number = sum(counts[name] for name in known if name not in texts)
+        # Most texts have a number too and must not count twice
+        result["count"] = max(with_number, with_text)
         result["chart"] = sorted(
             ((max(ts, start), value) for ts, value in result["chart"]),
             key=lambda point: point[0],
         )
         return result
+
+    async def buckets(
+        self, measurement: str, name: str, start: int, end: int, slot: int
+    ) -> tuple[int, list[Bucket]]:
+        """Extremes and number of values per slot, returns the real slot length.
+
+        Long ranges consist of whole hours, which are remembered.
+        """
+        if slot < HOUR:
+            return slot, await self._extremes(measurement, name, start, end, slot)
+        width = -(-slot // HOUR) * HOUR
+
+        async def read(begin: int, until: int) -> list[Bucket]:
+            return await self._extremes(measurement, name, begin, until, HOUR)
+
+        first, last = -(-start // HOUR) * HOUR, (end + 1) // HOUR * HOUR
+        if self.overview is None:
+            return width, merge(await read(start, end), width)
+        source = f"{self.connection.url}\n{self.connection.database}"
+        rows = await self.overview.hours(source, measurement, name, (first, last), read)
+        if start < first:
+            rows = await read(start, first - 1) + rows
+        if end >= last:
+            rows += await read(last, end)
+        return width, merge(rows, width)
+
+    async def _extremes(
+        self, measurement: str, name: str, start: int, end: int, slot: int
+    ) -> list[Bucket]:
+        key = ident(name)
+        return [
+            (row[0], float(row[1]), float(row[2]), row[3])
+            for row in await self._grouped(
+                measurement, f"min({key}),max({key}),count({key})", start, end, slot
+            )
+            if row[3]
+        ]
+
+    async def _grouped(
+        self, measurement: str, what: str, start: int, end: int, slot: int
+    ) -> list[list[Any]]:
+        """One row per slot, a long range is read in parts at the same time."""
+        parts = min(PARTS, max(1, (end - start) // DAY_NS))
+        size = (end - start) // parts + slot
+        limit = asyncio.Semaphore(PARALLEL)
+
+        async def part(begin: int, until: int) -> list[list[Any]]:
+            async with limit:
+                answer = await self.query(
+                    f"SELECT {what} FROM {ident(measurement)}"
+                    f" WHERE {self._range(begin, until)}"
+                    f" GROUP BY time({slot}ns) fill(none)",
+                    patient=True,
+                )
+            return [
+                row for series in answer[0].get("series", []) for row in series["values"]
+            ]
+
+        ranges = []
+        begin = start
+        while begin <= end:
+            # No slot is cut in two
+            until = min(end, (begin + size) // slot * slot - 1)
+            ranges.append(part(begin, until))
+            begin = until + 1
+        return [row for rows in await asyncio.gather(*ranges) for row in rows]
 
     async def _number_chart(
         self, where: str, name: str, kind: str, slot: int
@@ -451,16 +579,29 @@ class InfluxV1:
         self, measurement: str, name: str, start: int, end: int, seconds: int
     ) -> dict[int, float]:
         """Mean of a number per time slot."""
-        results = await self.query(
-            f"SELECT mean({ident(name)}) FROM {ident(measurement)}"
-            f" WHERE {self._range(start, end)} GROUP BY time({int(seconds)}s) fill(none)",
+        what = f"mean({ident(name)})"
+        rows = await self._grouped(measurement, what, start, end, seconds * 10**9)
+        return {row[0]: float(row[1]) for row in rows if row[1] is not None}
+
+    async def means_and_last(
+        self, measurement: str, name: str, start: int, end: int, seconds: int
+    ) -> dict[int, tuple[float, float]]:
+        """Mean and last number per time slot."""
+        what = f"mean({ident(name)}),last({ident(name)})"
+        rows = await self._grouped(measurement, what, start, end, seconds * 10**9)
+        return {
+            row[0]: (float(row[1]), float(row[2])) for row in rows if row[1] is not None
+        }
+
+    async def texts(self, measurement: str, name: str, limit: int) -> list[str]:
+        """Different texts of a field."""
+        answer = await self.query(
+            f"SELECT distinct({ident(name)}) FROM {ident(measurement)} LIMIT {limit}",
             patient=True,
         )
-        return {
-            row[0]: float(row[1])
-            for series in results[0].get("series", [])
-            for row in series["values"]
-        }
+        return [
+            row[1] for series in answer[0].get("series", []) for row in series["values"]
+        ]
 
     async def recent(
         self, measurements: list[str], since: int, seconds: int
@@ -636,6 +777,8 @@ class InfluxV1:
         self, measurement: str, targets: list[tuple[int, dict[str, str]]]
     ) -> None:
         """Delete single points, identified by time and tags."""
+        times = [ts for ts, _ in targets]
+        self.touch(measurement, min(times), max(times))
         keys = await self.tag_keys(measurement)
         statements = []
         for ts, tags in targets:
@@ -651,6 +794,7 @@ class InfluxV1:
 
     async def delete_range(self, measurement: str, start: int, end: int) -> None:
         """Delete everything in a time range."""
+        self.touch(measurement, start, end)
         await self.query(
             f"DELETE FROM {ident(measurement)} WHERE {self._range(start, end)}",
             write=True,
@@ -658,6 +802,7 @@ class InfluxV1:
 
     async def delete_tagged(self, measurement: str, source: str) -> None:
         """Delete all points that were added by one job."""
+        self.touch(measurement)
         await self.query(
             f"DELETE FROM {ident(measurement)} WHERE {ident('source')} = {text(source)}",
             write=True,
@@ -665,6 +810,7 @@ class InfluxV1:
 
     async def drop(self, measurement: str) -> None:
         """Delete a measurement as a whole, it also disappears from all lists."""
+        self.touch(measurement)
         await self.query(f"DELETE FROM {ident(measurement)}", write=True)
 
 

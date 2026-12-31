@@ -1,8 +1,10 @@
 """Condensing of old values. Pure logic without I/O.
 
-Several points of a time slot become one. A value counts as long as it was
-valid, not by the number of points: a sensor that writes only changes would
-otherwise get a wrong mean.
+Condenser: several points of a time slot become one. A value counts as long as
+it was valid, not by the number of points: a sensor that writes only changes
+would otherwise get a wrong mean.
+
+Thinner: equal values between two changes are left out, nothing is calculated.
 """
 
 from __future__ import annotations
@@ -13,7 +15,9 @@ from typing import Any
 from .lineproto import Point
 from .rules import FIELD_BOOL, FIELD_MAX, FIELD_MIN, FIELD_STATE, FIELD_VALUE, SECOND
 
-SLOTS = (60, 300, 900, 3600)
+SLOTS = (15, 30, 60, 300, 900, 3600)
+# Longest distance between two equal values
+DISTANCES = (60, 300, 600, 1800, 3600, 21_600, 86_400)
 # Older values are not carried into a slot, in between there may be an outage
 CARRY_NS = 3600 * SECOND
 _DROPPED = ("logger_repeated", "logger_corrected", "logger_changed_by", "repeated")
@@ -167,3 +171,59 @@ def _measured(name: str, value: Any, point: Point) -> bool:
         and name not in point.int_fields
         and not name.startswith("logger_")
     )
+
+
+class Thinner:
+    """Keeps the first and the last of equal values, 000011111 becomes 0011.
+
+    In between one value stays at least every so many seconds. Points that are
+    further apart than that are kept as well, so an outage remains a gap.
+    """
+
+    def __init__(self, seconds: int) -> None:
+        self._distance = seconds * SECOND
+        # Last point that stays, and the newest equal one behind it
+        self._kept: dict[_Key, Point] = {}
+        self._waiting: dict[_Key, Point] = {}
+        self.result: list[Point] = []
+        self.before = 0
+
+    def add(self, points: list[Point]) -> None:
+        """Process points, sorted by time."""
+        for point in points:
+            self.before += 1
+            key = tuple(sorted(point.tags.items()))
+            kept = self._kept.get(key)
+            waiting = self._waiting.pop(key, None)
+            previous = waiting or kept
+            if (
+                previous is None
+                or point.ts - previous.ts > self._distance
+                or _content(point) != _content(previous)
+            ):
+                if waiting:
+                    self.result.append(waiting)
+                self._keep(key, point)
+                continue
+            if waiting and point.ts - kept.ts > self._distance:
+                self._keep(key, waiting)
+            self._waiting[key] = point
+
+    def _keep(self, key: _Key, point: Point) -> None:
+        self._kept[key] = point
+        self.result.append(point)
+
+    def take(self) -> list[Point]:
+        """Finish and hand over what was collected."""
+        for key, point in self._waiting.items():
+            self._keep(key, point)
+        self._waiting.clear()
+        result, self.result = self.result, []
+        self.before = 0
+        result.sort(key=lambda point: point.ts)
+        return result
+
+
+def _content(point: Point) -> dict[str, Any]:
+    """Everything a point says, without marks of this app."""
+    return {name: x for name, x in point.fields.items() if name not in _DROPPED}

@@ -1,8 +1,9 @@
 """Condensing of old values."""
 
+import itertools
 import random
 
-from influx_logger.condense import Condenser
+from influx_logger.condense import Condenser, Thinner
 from influx_logger.lineproto import Point
 from influx_logger.rules import SECOND
 import pytest
@@ -135,3 +136,74 @@ def test_portions_do_not_matter():
     for i in range(0, 500, 13):
         condenser.add(points[i : i + 13])
     assert condenser.take() == whole
+
+
+def thin(points, seconds=600):
+    thinner = Thinner(seconds)
+    thinner.add(points)
+    assert thinner.before == len(points)
+    return thinner.take()
+
+
+def test_equal_values_keep_first_and_last():
+    values = "0000001111110000111"
+    points = [point(i * 60, float(x)) for i, x in enumerate(values)]
+    found = thin(points, 3600)
+    assert "".join(str(int(p.fields["value"])) for p in found) == "00110011"
+    assert [p.ts for p in found] == [
+        START + i * 60 * SECOND for i in (0, 5, 6, 11, 12, 15, 16, 18)
+    ]
+    # Single changes and different values are not touched
+    points = [point(i, float(i % 2)) for i in range(9)]
+    assert thin(points) == points
+
+
+def test_equal_values_stay_at_least_every_few_minutes():
+    points = [point(i * 60, 5.0) for i in range(61)]
+    found = thin(points)
+    assert [(p.ts - START) // SECOND // 60 for p in found] == [0, 10, 20, 30, 40, 50, 60]
+    # Irregular times: the distance is never larger than asked for
+    chance = random.Random(3)
+    seconds = sorted(chance.sample(range(20_000), 900))
+    found = thin([point(s, 5.0) for s in seconds])
+    times = [(p.ts - START) // SECOND for p in found]
+    gaps = [b - a for a, b in itertools.pairwise(seconds)]
+    limit = max(600, *gaps)
+    assert all(b - a <= limit for a, b in itertools.pairwise(times))
+    assert (times[0], times[-1]) == (seconds[0], seconds[-1])
+    assert len(found) < 80
+
+
+def test_equal_values_leave_an_outage_visible():
+    points = [point(i * 60, 5.0) for i in (*range(5), *range(100, 105))]
+    assert [(p.ts - START) // SECOND // 60 for p in thin(points)] == [0, 4, 100, 104]
+
+
+def test_equal_values_compare_every_field():
+    # Another attribute is another value, a mark of the app is not
+    points = [
+        point(0, 5.0, level=1),
+        point(1, 5.0, level=1, logger_repeated=True),
+        point(2, 5.0, level=1),
+        point(3, 5.0, level=2),
+        point(4, 5.0, level=2),
+    ]
+    assert thin(points) == [points[0], *points[2:]]
+    # A condensed value with other extremes is not equal
+    points = [point(i, 5.0, logger_min=float(i), logger_max=9.0) for i in range(3)]
+    assert thin(points) == points
+    # Texts and switches, each series on its own
+    points = [
+        Point("m", {"s": s}, {"state": "on", "value": 1.0}, START + i * SECOND)
+        for i in range(5)
+        for s in "ab"
+    ]
+    assert len(thin(points)) == 4
+
+
+def test_equal_values_can_be_removed_again():
+    chance = random.Random(5)
+    points = [point(i * 20, float(chance.randint(0, 2) // 2)) for i in range(5000)]
+    once = thin(points)
+    assert len(once) < 0.9 * len(points)
+    assert thin(once) == once
