@@ -71,7 +71,7 @@ export function renderList() {
   if (!rows) return;
   const { view } = state;
   const words = state.query.toLowerCase().split(/\s+/).filter(Boolean);
-  const passes = { all: () => true, on: (e) => e.on, recent: (e) => e.recent };
+  const passes = { all: () => true, on: (e) => e.on };
   const count = (key) => state.entities.filter(passes[key]).length;
   const found = state.entities.filter((e) => passes[state.filter](e) && words.every((w) => `${e.name} ${place(e)} ${e.id}`.toLowerCase().includes(w)));
   const groups = grouped(found);
@@ -81,7 +81,7 @@ export function renderList() {
 
   $("search").placeholder = `${formatNumber(count(state.filter))} Entitäten durchsuchen`;
   $("filters").replaceChildren(segments(
-    [["on", "Aufgezeichnet"], ["all", "Alle"], ...(count("recent") || state.filter === "recent" ? [["recent", `Neu ${count("recent")}`, "In den letzten 24 Stunden eingeschaltet"]] : [])],
+    [["on", "Aufgezeichnet"], ["all", "Alle"]],
     state.filter, (key) => { state.filter = key; renderList(); }, "Umfang"));
   $("fold").replaceChildren(...(view.group ? [button(allClosed ? "Ausklappen" : "Einklappen", () => saveView({ collapsed: allClosed ? [] : titles }), "text")] : []));
 
@@ -114,6 +114,15 @@ export function renderList() {
 export async function selectFirst() {
   const first = $("rows")?.querySelector(".ent .eb");
   if (first) await run(() => select(first.dataset.id))();
+}
+
+// The next or the one before, in the order of the list
+export async function neighbour(direction) {
+  const all = [...($("rows")?.querySelectorAll(".ent:not(.at) .eb") ?? [])];
+  const next = all[all.findIndex((node) => node.dataset.id === state.selected) + direction];
+  if (!next) return;
+  next.scrollIntoView({ block: "nearest" });
+  await select(next.dataset.id);
 }
 
 // The same node as long as its content is the same

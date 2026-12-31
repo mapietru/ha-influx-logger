@@ -68,11 +68,11 @@ sofort.
 
 | Regel | Wirkung |
 | --- | --- |
-| Schreiben | Bei Änderung ist der Standard. „Jeder Empfang“ schreibt auch gleiche Werte. Dafür fragt die App jede Sekunde nach, wann zuletzt etwas gemeldet wurde. |
-| Gleichen Wert wiederholen | Bleibt der Wert so lange gleich, wird er erneut geschrieben. Jede Änderung startet die Zeit neu. |
+| Wann | Bei Änderung ist der Standard. „Jeder Empfang“ schreibt auch gleiche Werte. Dafür fragt die App jede Sekunde nach, wann zuletzt etwas gemeldet wurde. |
+| Gleichen Wert wiederholen | Bleibt der Wert so lange gleich, wird er erneut geschrieben. Jeder geschriebene Wert startet die Zeit neu. |
 | Kleinste Änderung | Kleinere Änderungen werden übersprungen. Der letzte übersprungene Wert wird vor der nächsten großen Änderung nachgetragen. |
 | Höchstens ein Wert | Begrenzt die Datenmenge. Der letzte Wert der Sperrzeit wird danach geschrieben. |
-| Stufe statt Schräge | Nach längerer Ruhe wird der alte Wert direkt vor der Änderung noch einmal geschrieben. Standard sind 10 Minuten. |
+| Stufe statt Schräge | Nach längerer Ruhe wird der alte Wert direkt vor der Änderung noch einmal geschrieben. Standard sind 10 Minuten. Texte und Schalter bekommen die Stufe bei jeder Änderung, außer die Regel ist aus. In der Liste steht an solchen Werten „Stufe“. |
 | Zählersprünge zurückhalten | Siehe „Fehlwerte zurückhalten“. |
 | Melden, wenn nichts kommt | Siehe „Überwachung“. Standard ist aus. |
 
@@ -104,6 +104,7 @@ wird nur, was in InfluxDB landet, Statistik und Energie-Dashboard von Home Assis
 | Standard | Zahl in `value`. Text in `state`, dazu eine Zahl in `value`, wenn es eine gibt. |
 | Nur Zahl | nur `value` |
 | Nur Text | nur `state` |
+| Text und Unix-Zeit | Text in `state`, dazu Millisekunden seit 1970 in `value`. Nur für Entitäten, deren Zustand ein Datum ist |
 | Boolean | `value_bool` mit `true` oder `false`, nur für Zustände wie Ein und Aus |
 
 Boolean hat ein eigenes Feld, weil InfluxDB in `value` nur Zahlen annimmt, sobald dort Zahlen
@@ -116,7 +117,9 @@ App in deren Reihenfolge ab 0. Alle anderen Texte bekommen erst dann eine Zahl, 
 der Entität unter **Zahl zu jedem Text** einträgst.
 
 Mehrere Zahlen werden zusammen gespeichert und gelten für neue Werte. Haben vorhandene Werte
-noch eine andere Zahl, nennt die App ihre Anzahl und passt sie mit **Anpassen** an.
+noch eine andere Zahl, nennt die App ihre Anzahl und passt sie mit **Anpassen** an. Für ganze
+Reihen, auch für Texte, die Home Assistant nicht mehr kennt, gibt es den Auftrag **Zahlen zu
+Texten**.
 
 Version 0.2.0 hat manchen Texten unpassende Zahlen gegeben. Unter **Vorgaben** steht dann
 **Zahlen zu Texten neu bestimmen** mit alter und neuer Zahl je Entität.
@@ -128,10 +131,31 @@ Version 0.2.0 hat manchen Texten unpassende Zahlen gegeben. Unter **Vorgaben** s
   gewählte Zeitspanne, zum Beispiel einen Tag. Mit den Datumsfeldern geht jeder Zeitraum.
 - **Bereich markieren:** im Graph mit Maus oder Finger ziehen. Die Liste zeigt dann genau diese
   Werte, zum Hineinzoomen, Korrigieren oder Löschen. Ein Klick markiert die Stelle darunter.
+- **Zoomen:** Strg und Mausrad an der Stelle des Zeigers, am Handy mit zwei Fingern.
+- **Min und Max** sind anklickbar und springen zu der Stelle. Einzelne Ausreißer bleiben auch
+  über Jahre sichtbar.
 - **Korrigieren** ändert den Wert und die Attribute eines Zeitpunkts, der Zeitstempel bleibt.
 - **Löschen** entfernt den ganzen Zeitpunkt. Ist ein Attribut gewählt, verschwindet nur dieses.
 
 Verlauf, Statistik und Energie-Dashboard in Home Assistant bleiben unberührt.
+
+| Taste | Wirkung |
+| --- | --- |
+| ← → | Zeitspanne zurück oder vor |
+| + − | Zoomen |
+| ↑ ↓ | Vorherige oder nächste Entität |
+| / | Suchen |
+| Esc | Zurück zum vorherigen Zeitraum |
+
+Lange Zeiträume mit vielen Werten merkt sich die App stundenweise (kleinster Wert, größter Wert,
+Anzahl). Der erste Aufruf dauert deshalb länger, danach geht es schnell.
+
+### Vergleichen
+
+**Vergleichen** legt eine zweite Reihe in den Graph: eine andere Entität, Messreihe oder
+Datenbank auf demselben Server. Darunter stehen Verlauf, Mittel und größte Abweichung. Passt die
+zweite Reihe mit einem Faktor oder Offset besser, schlägt die App beide vor und setzt sie auf
+Wunsch in **Daten übernehmen** ein. Der Vergleich ändert keine Werte.
 
 ## Datenpflege
 
@@ -142,13 +166,14 @@ her. Es läuft immer nur ein Auftrag.
 | Auftrag | Zweck |
 | --- | --- |
 | Daten übernehmen | Werte aus einer anderen Messreihe, Datenbank (InfluxDB 1.x), CSV-Datei oder der Statistik von Home Assistant |
-| Alte Werte verdichten | Viele Einzelwerte zu Mittelwerten zusammenfassen, einmal oder künftig jede Nacht |
+| Alte Werte verdichten | Mittelwerte bilden oder gleiche Werte entfernen, einmal oder künftig jede Nacht |
+| Zahlen zu Texten | Allen gespeicherten Texten einer Reihe eine Zahl geben, auch einem Datum |
 | Ausreißer suchen | Unmögliche Werte finden und entfernen: zu klein, zu groß, kurze Sprünge, gefallene Zähler |
 | Zeitraum ändern | Alle Werte einer Zeit löschen, auf einen Wert setzen oder umrechnen |
 | Messreihen löschen | Komplett aus der Datenbank entfernen, auch solche, die nicht mehr aufgezeichnet werden |
 
 Das **Protokoll** zeigt jeden Eingriff und nimmt ihn auf Wunsch zurück. Die Sicherungen liegen
-30 Tage im Datenordner der App. Ist der Platz knapp, beginnt der Auftrag nicht oder bricht ab und
+30 Tage im Datenordner der App, aber nicht in Backups von Home Assistant. Ist der Platz knapp, beginnt der Auftrag nicht oder bricht ab und
 stellt alles wieder her. Beim Löschen von Messreihen lässt sich die Sicherung abwählen, dann gibt
 es kein Zurück.
 
@@ -156,8 +181,9 @@ es kein Zurück.
 
 - **Nur die Zeit davor** ist der Standard und fasst vorhandene Werte nicht an. Alternativ füllt
   die App auch Lücken ab 3 Stunden, oder die Quelle ersetzt das Ziel.
-- **Malnehmen mit** gleicht Einheiten an, zum Beispiel 0,001 von Wh nach kWh. Überschneiden sich
-  beide Reihen, vergleicht die App sie und schlägt den Faktor vor.
+- **Faktor** und **Offset** gleichen Einheiten an: neu = alt × Faktor + Offset, zum Beispiel
+  Faktor 0,001 von Wh nach kWh. Überschneiden sich beide Reihen, vergleicht die App sie und schlägt
+  den Faktor vor.
 - **CSV:** Trennzeichen, Datum und Dezimalkomma werden erkannt. Eine Spalte enthält die Zeit, eine
   den Wert.
 - **HA-Statistik** hat einen Wert je Stunde, dafür reicht sie oft Jahre zurück.
@@ -165,12 +191,22 @@ es kein Zurück.
 
 ### Alte Werte verdichten
 
-Beispiel: Werte, die älter als ein Jahr sind, auf 5 Minuten zusammenfassen. Oder ein Sensor
-sendet viel zu oft, dann ab einem Tag auf eine Minute.
+**Mittelwert:** zum Beispiel Werte, die älter als ein Jahr sind, auf 5 Minuten zusammenfassen.
+Oder ein Sensor sendet viel zu oft, dann ab einem Tag auf 15 Sekunden bis eine Stunde.
 
 - Aus Messwerten wird der nach Dauer gewichtete Mittelwert. Kleinster und größter Wert bleiben als
   `logger_min` und `logger_max` am selben Punkt erhalten. Zähler behalten ihren letzten Stand.
 - Texte und Schalter bleiben unverändert.
+
+**Gleiche Werte entfernen:** Von gleichen Werten hintereinander bleiben der erste und der letzte,
+aus 000000111111 wird 0011. Das geht auch mit Texten und Schaltern, kein Wert wird verändert.
+
+- **Mindestens ein Wert alle** lässt auch dazwischen Werte stehen, zum Beispiel alle 10 Minuten.
+  So entstehen in Grafana keine Lücken. Echte Pausen bleiben, wie sie sind.
+- Bei sehr vielen Werten ist die Zahl in der Vorschau aus Stichproben geschätzt.
+
+Für beide gilt:
+
 - **Künftig automatisch** macht daraus eine Regel. Sie läuft nachts zwischen 2 und 5 Uhr. Ohne
   diesen Schalter bleibt es bei dem einen Mal.
 - Nach 30 Tagen ist die Sicherung weg, die Einzelwerte lassen sich dann nicht mehr herstellen.
@@ -180,6 +216,12 @@ Der höchste Wert je Tag, auch über verdichtete Zeiten hinweg, zum Beispiel in 
 ```sql
 SELECT max("value"), max("logger_max") FROM "sensor.beispiel" WHERE $timeFilter GROUP BY time(1d)
 ```
+
+### Messreihen löschen
+
+Hier stehen auch Reihen, die nicht aufgezeichnet werden. Reihen anderer Programme lassen sich mit
+**Behalten** schützen. Sie gelten dann nicht mehr als unbenutzt und lassen sich erst nach
+**Freigeben** löschen.
 
 ## Status und Überwachung
 
@@ -238,7 +280,7 @@ den `tags_attributes` `friendly_name` und `device_name`:
 - **Felder:** `value`, `state` und `value_bool`, siehe „Wie gespeichert wird“
 - **Attribute:** Zahlen unter ihrem Namen, Texte mit `_str` am Ende
 - **Zusätzliche Felder, nur wenn zutreffend:**
-  - `logger_repeated` bei Wiederholungen
+  - `logger_repeated` bei Wiederholungen und Stufen
   - `logger_changed_by` mit Automation, Skript oder Benutzer
   - `logger_corrected` nach einer Korrektur
   - `logger_min` und `logger_max` nach dem Verdichten
@@ -262,5 +304,7 @@ tap_action:
 ## Datenschutz
 
 Die Zugangsdaten liegen nur im Datenordner der App. Sie sind damit auch in Backups von Home
-Assistant enthalten. Die App verbindet sich nur mit Home Assistant und der eingetragenen
+Assistant enthalten. Nicht enthalten sind die Sicherungen des Protokolls und der Zwischenspeicher
+der Graphen. Nach dem Einspielen eines Backups lassen sich ältere Eingriffe deshalb nicht mehr
+rückgängig machen. Die App verbindet sich nur mit Home Assistant und der eingetragenen
 Datenbank.

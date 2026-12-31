@@ -72,7 +72,7 @@ function databaseBlock(a) {
   if (f.error) return block("Datenbank", el("p", { class: "hint wrap" }, `Gerade keine Angaben. ${f.error}`));
   const hours = Number(/^(\d+)h/.exec(f.retention ?? "")?.[1] ?? 0);
   const sizes = (a?.sizes ?? []).map(([day, size]) => [new Date(`${day}T12:00:00`).getTime(), size / 1e6]);
-  const orphans = state.measurements?.filter((m) => !m.entity) ?? [];
+  const orphans = state.measurements?.filter((m) => !m.entity && !m.keep) ?? [];
   const growth = a?.growth;
   return block(`Datenbank ${f.database}`,
     f.size === null || f.size === undefined ? null : el("p", { class: "big" }, el("b", {}, formatSize(f.size)), growth > 0 ? ` plus etwa ${formatSize(growth)} am Tag, ${formatSize(growth * 365)} im Jahr` : growth === null || growth === undefined ? " Der Zuwachs ist nach einem Tag bekannt" : " zuletzt ohne Zuwachs"),

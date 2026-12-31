@@ -820,9 +820,11 @@ class Care:
     def _condensable(self) -> list[str]:
         return [x for x in sorted(self._service.loggers) if self._is_number(x)]
 
-    def _end(self, days: int, seconds: int) -> int:
-        slot = seconds * SECOND
-        return (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS // slot * slot
+    @staticmethod
+    def _end(days: int, seconds: int, equal: bool) -> int:
+        end = (time.time_ns() - days * DAY_NS) // HOUR_NS * HOUR_NS
+        # Equal values know no slots
+        return end if equal else end // (seconds * SECOND) * seconds * SECOND
 
     def _plan_condense(self, data: dict[str, Any]) -> _Condensing:
         days, seconds = _integer(data, "days"), _integer(data, "seconds")
@@ -846,8 +848,9 @@ class Care:
             entities = sorted(self._service.loggers)
         else:
             entities = self._condensable()
-        end = self._end(days, seconds)
-        return _Condensing(entities, days, seconds, end, method == "equal")
+        equal = method == "equal"
+        end = self._end(days, seconds, equal)
+        return _Condensing(entities, days, seconds, end, equal)
 
     def _reducer(self, entity_id: str, plan: _Condensing) -> Condenser | Thinner:
         if plan.equal:
@@ -992,7 +995,7 @@ class Care:
             names = [x for x in MAIN if x in types] or [FIELD_VALUE]
         reducer = self._reducer(entity_id, plan)
         copy = self._service.journal.begin(name, "condense", group=group, note=plan.note)
-        begin = max(start, first // slot * slot)
+        begin = max(start, first if plan.equal else first // slot * slot)
         before = after = 0
         error: BaseException | None = None
         try:
@@ -1075,7 +1078,7 @@ class Care:
         for rule in rules:
             days, start = rule["days"], rule["done"]
             equal = rule.get("method") == "equal"
-            end = self._end(days, rule["seconds"])
+            end = self._end(days, rule["seconds"], equal)
             if end - start >= (WEEK_NS if days >= 30 else DAY_NS):
                 plan = _Condensing([rule["id"]], days, rule["seconds"], end, equal)
                 old, new, entry = await self._condense(rule["id"], start, plan, group)
@@ -1475,6 +1478,7 @@ class Care:
             "from": start // 1_000_000,
             "to": end // 1_000_000,
             "charts": self._charts(charts),
+            "measurement": other.measurement,
             "slot": seconds,
             "count": len(pairs),
             "difference": [(ts // 1_000_000, a - b) for ts, a, b in pairs],
@@ -1498,7 +1502,7 @@ class Care:
         found = await influx.means_and_last(name, key, start, end, seconds)
         slot = seconds * SECOND
         result: dict[int, float] = {}
-        last, seen = await influx.number_before(name, start, key), start
+        seen, last = await influx.point_before(name, start, key) or (start, None)
         for ts in range(start // slot * slot, end + 1, slot):
             if ts in found:
                 result[ts], last = found[ts]

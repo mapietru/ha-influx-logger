@@ -123,6 +123,31 @@ def test_corrected_fields():
             corrected_fields(fields, text)
 
 
+def test_settings_of_version_0_4_0(tmp_path):
+    """Rules of 0.4.0 know no method and no step for every received value."""
+    old = {
+        "version": 1,
+        "defaults": {"mode": "all", "repeat_min": 10, "hold_min": 1},
+        "entities": {
+            "sensor.energy": {
+                "on": True,
+                "rules": {"mode": "changes"},
+                "condense": {"days": 30, "seconds": 300, "done": 1796148000000000000},
+            },
+            "switch.pump": {"on": True, "rules": {"mode": "all"}},
+        },
+    }
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps(old))
+    settings = Settings(path)
+    settings.save()
+    new = json.loads(path.read_text())
+    assert new["entities"] == old["entities"]
+    assert new["defaults"] == old["defaults"]
+    rules = settings.rules("switch.pump")
+    assert (rules.mode, rules.repeat_min, rules.hold_min) == ("all", 10, 1)
+
+
 def test_files_of_version_0_3_0(tmp_path):
     """Settings and copies made by 0.3.0, nothing gets lost and no job is waiting."""
     old = {

@@ -14,7 +14,7 @@ async def eventually(influx, measurement, expected, timeout=15):
     found = []
 
     async def check():
-        found[:] = await influx.values(measurement)
+        found[:] = [row["value"] for row in await influx.changes(measurement)]
         return found == expected
 
     try:
@@ -127,7 +127,10 @@ async def test_who_changed_it(app, ha, influx):
 
     async def rows():
         found = await influx.rows("input_boolean.lampe")
-        return found if len(found) >= 5 else None
+        # Right before each change stands the old value, so that it is a step
+        steps = [row for row in found if "logger_repeated" in row]
+        found = [row for row in found if "logger_repeated" not in row]
+        return found if steps and len(found) >= 5 else None
 
     found = (await wait_for(rows))[-3:]
     assert [(r["value"], r["state"], r["logger_changed_by"]) for r in found] == [
@@ -252,7 +255,7 @@ async def test_rename_keeps_the_curve(app, ha, influx):
         return found.get("input_boolean.lampe_neu", {}).get("renamed")
 
     await wait_for(renamed)
-    before = await influx.values("input_boolean.lampe")
+    before = [r["value"] for r in await influx.changes("input_boolean.lampe")]
     await ha.call("input_boolean.turn_off", entity_id="input_boolean.lampe_neu")
     await eventually(influx, "input_boolean.lampe", [*before, 0])
     detail = await app.get("entities/input_boolean.lampe_neu")
@@ -497,7 +500,7 @@ async def test_store_as(app, ha, influx):
     await app.rules(entity, store="text")
 
     async def rows():
-        found = await influx.rows(entity, '"value","value_bool","state"')
+        found = await influx.changes(entity, '"value","value_bool","state"')
         return found if len(found) == 6 else None
 
     found = [{k: v for k, v in r.items() if k != "time"} for r in await wait_for(rows)]
@@ -512,19 +515,19 @@ async def test_store_as(app, ha, influx):
     ]
     view = await values(app, entity)
     # A point with a text shows the text, also without a number
-    assert [value for _, value in view["chart"]] == ["on", 1, 0, 0, 1, "on"]
-    assert view["summary"]["count"] == 6
+    assert [value for _, value in view["chart"]] == ["on", 1, 1, 0, 0, 0, 1, "on"]
+    assert view["summary"]["count"] == 8
     point = next(p for p in view["points"] if p["value"] == 0)
     change = {"time": point["time"], "tags": point["tags"], "values": {"": "1"}}
     await app.request("POST", f"entities/{entity}/correct", change)
     view = await values(app, entity)
-    assert [value for _, value in view["chart"]].count(0) == 1
+    assert [value for _, value in view["chart"]].count(0) == 2
     await app.request(
         "POST", f"entities/{entity}/undo", {"entry": view["journal"][0]["id"]}
     )
     view = await values(app, entity)
     # A point with a text shows the text, also without a number
-    assert [value for _, value in view["chart"]] == ["on", 1, 0, 0, 1, "on"]
+    assert [value for _, value in view["chart"]] == ["on", 1, 1, 0, 0, 0, 1, "on"]
 
 
 async def test_numbers_for_texts(app, ha, influx):
@@ -546,7 +549,7 @@ async def test_numbers_for_texts(app, ha, influx):
     # "done" is text only by the user, "broken" is not in the list
     await eventually(influx, entity, [1, 2, 10])
     await asyncio.sleep(2)
-    rows = await influx.rows(entity, '"value","state"')
+    rows = await influx.changes(entity, '"value","state"')
     assert [r["state"] for r in rows] == ["run", "done", "done", "run", "broken", "done"]
     assert (await app.get(f"entities/{entity}"))["numbers"] == numbers | {"broken": None}
     await app.stop()
@@ -564,8 +567,11 @@ async def test_stored_numbers_follow_the_map(app, ha, influx):
             await app.enable(entity)
             await eventually(influx, entity, [0])
     await eventually(influx, entity, [0, 0])
-    before = await influx.rows(entity, '"value","state"')
+    before = await influx.changes(entity, '"value","state"')
     assert [r["state"] for r in before] == ["Aus", "Eco", "Aus"]
+    # The steps before each change get the new number as well
+    old = len(await influx.rows(entity, '"state"'))
+    assert old == 5
     assert (await app.get(f"{path}/numbers"))["count"] == 0
 
     body = {"rules": {}, "measurement": None, "numbers": {"Aus": 5, "Eco": 6}}
@@ -573,16 +579,17 @@ async def test_stored_numbers_follow_the_map(app, ha, influx):
     # The present state is written with its new number
     await eventually(influx, entity, [0, 0, 5])
     view = await values(app, entity)
-    assert [value for _, value in view["chart"]] == ["Aus", "Eco", "Aus", "Aus"]
-    assert (await app.get(f"{path}/numbers"))["count"] == 3
-    assert (await app.request("POST", f"{path}/numbers", {}))["count"] == 3
-    assert await influx.values(entity) == [5, 6, 5, 5]
+    texts = [value for _, value in view["chart"]]
+    assert texts == ["Aus", "Aus", "Eco", "Eco", "Aus", "Aus"]
+    assert (await app.get(f"{path}/numbers"))["count"] == old
+    assert (await app.request("POST", f"{path}/numbers", {}))["count"] == old
+    assert await influx.values(entity) == [5, 5, 6, 6, 5, 5]
     assert (await app.get(f"{path}/numbers"))["count"] == 0
 
     entry = (await values(app, entity))["journal"][0]
-    assert (entry["action"], entry["count"]) == ("numbers", 3)
+    assert (entry["action"], entry["count"]) == ("map", old)
     await app.request("POST", f"{path}/undo", {"entry": entry["id"]})
-    assert (await influx.rows(entity, '"value","state"'))[:3] == before
+    assert (await influx.changes(entity, '"value","state"'))[:3] == before
     await app.enable(entity, False)
 
     # Many points without a number, mixed with others and another series
@@ -620,9 +627,10 @@ async def test_numbers_are_determined_again(app, ha, influx):
     assert found[entity]["old"] == old
     assert found[entity]["new"] == {"Aus": 0, "An": 1, "Eco": 4}
     result = await app.request("POST", "numbers", {"ids": [entity], "stored": True})
-    assert result == {"entities": 1, "count": 2}
+    # Aus with 2, its step, An with 3
+    assert result == {"entities": 1, "count": 3}
     assert entity not in {p["id"] for p in await app.get("numbers")}
-    assert (await influx.values(entity))[:3] == [0, 0, 1]
+    assert (await influx.values(entity))[:4] == [0, 0, 0, 1]
     await app.enable(entity, False)
 
 
@@ -894,6 +902,8 @@ async def test_same_format_as_home_assistant(app, ha, influx, session):
             tags = tuple(sorted(series["tags"].items()))
             for row in series["values"]:
                 fields = dict(zip(series["columns"], row, strict=True))
+                if fields.get("logger_repeated"):
+                    continue  # the step before a change, only the app has it
                 found[fields.pop("time"), tags] = {
                     k: v
                     for k, v in fields.items()

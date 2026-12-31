@@ -6,7 +6,7 @@ export const state = {
   page: "list",
   entities: [],
   query: "",
-  // "on": recorded, "all", "recent": switched on in the last 24 hours
+  // "on": recorded or "all"
   filter: "on",
   view: { group: "area", attributes: false, collapsed: [], width: 336 },
   sparks: {},
@@ -20,6 +20,11 @@ export const state = {
   // Part of the range marked in the chart
   mark: null,
   dragging: false,
+  // Earlier views of the chart, Esc goes back
+  past: [],
+  zoomedAt: 0,
+  // Second curve: {source, other, database, measurement, result, error}
+  compare: null,
   limit: 100,
   values: null,
   loadedAt: 0,

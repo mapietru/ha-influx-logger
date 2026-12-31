@@ -104,6 +104,18 @@ async def job(page, title):
     await expect(page.locator("#main h1")).to_have_text(title)
 
 
+async def pick(page, selector, key, search=None):
+    """The menu of the app instead of the one of the browser."""
+    button = page.locator(selector)
+    await button.click()
+    await fits(page)
+    if search:
+        await page.fill(".menu-search", search)
+    await page.click(f'.option[data-key="{key}"]')
+    await expect(page.locator(".menu")).to_have_count(0)
+    await expect(button).to_have_attribute("data-value", str(key))
+
+
 async def confirm(page, text):
     """The bar says what will happen, then it is done."""
     await expect(page.locator("#jobbar")).to_contain_text(text)
@@ -320,10 +332,9 @@ async def test_import_from_database(page, influx, data):
     await job(page, "Daten übernehmen")
     await page.click("#main .seg button:text-is('Datenbank')")
     await page.click("button:text-is('Datenbanken lesen')")
-    await page.select_option("#job-database", OTHER)
-    await page.fill("#job-measurement", "alt.pumpe")
-    await page.press("#job-measurement", "Tab")
-    await page.select_option("#job-entity", data)
+    await pick(page, "#job-database", OTHER)
+    await pick(page, "#job-measurement", "alt.pumpe", "pumpe")
+    await pick(page, "#job-entity", data)
     await page.fill("#job-factor", "1000")
     await page.press("#job-factor", "Tab")
     await confirm(page, "199 Werte kommen dazu.")
@@ -348,13 +359,13 @@ async def test_import_from_csv(page, influx, data, tmp_path):
     # From the page of the entity, so the target is known
     await entity(page, "Pumpe Leistung")
     await page.click(".inspector .row:has-text('Daten übernehmen')")
-    await expect(page.locator("#job-entity")).to_have_value(data)
+    await expect(page.locator("#job-entity")).to_have_attribute("data-value", data)
     await page.click("#main .seg button:text-is('CSV')")
     await page.set_input_files("#job-file", file)
-    await expect(page.locator("#job-time")).to_have_value("0")
-    await expect(page.locator("#job-valuecolumn")).to_have_value("2")
+    await expect(page.locator("#job-time")).to_have_attribute("data-value", "0")
+    await expect(page.locator("#job-valuecolumn")).to_have_attribute("data-value", "2")
     if await page.locator("#job-only").count():
-        await page.select_option("#job-only", "a")
+        await pick(page, "#job-only", "a")
     await confirm(page, "kommen dazu.")
     await undo(page)
 
@@ -362,7 +373,7 @@ async def test_import_from_csv(page, influx, data, tmp_path):
 async def test_import_from_statistics(page, data):
     await job(page, "Daten übernehmen")
     await page.click("#main .seg button:text-is('HA-Statistik')")
-    await page.select_option("#job-entity", "sensor.ui_mode")
+    await pick(page, "#job-entity", "sensor.ui_mode")
     await expect(page.locator("#main .note")).to_contain_text("Langzeitstatistik")
     await expect(page.locator("#job-go")).to_be_disabled()
 
@@ -370,13 +381,13 @@ async def test_import_from_statistics(page, data):
 async def test_condense(page, app, influx, data):
     before = await rows(influx, data)
     await job(page, "Alte Werte verdichten")
-    await page.select_option("#job-entity", data)
-    await page.select_option("#job-days", "7")
+    await pick(page, "#job-entity", data)
+    await pick(page, "#job-days", "7")
     # One value per hour, only the outlier shares a slot with another one
     await expect(page.locator("#jobbar")).to_contain_text(
         re.compile(r"Aus 55\d Werten werden 55\d")
     )
-    await page.select_option("#job-seconds", "3600")
+    await pick(page, "#job-seconds", "3600")
     await page.locator("#main .switch").click()
     await confirm(page, "Aus ")
     await expect(page.locator("#main")).to_contain_text("Läuft schon automatisch")
@@ -392,8 +403,8 @@ async def test_condense(page, app, influx, data):
 async def test_outliers(page, influx, data):
     before = await rows(influx, data)
     await job(page, "Ausreißer suchen")
-    await page.select_option("#job-entity", data)
-    await page.select_option("#job-days", "0")
+    await pick(page, "#job-entity", data)
+    await pick(page, "#job-days", "0")
     await page.fill("#job-high", "1000")
     await page.press("#job-high", "Tab")
     await expect(page.locator(".dot.hit")).to_have_count(1)
@@ -456,6 +467,276 @@ async def test_held_values(page, app, ha):
     await wait_for(decided)
 
 
+async def test_menu(page, data):
+    """Search, keys and a name that is not in the list."""
+    await job(page, "Daten übernehmen")
+    button = page.locator("#job-entity")
+    await button.focus()
+    await page.keyboard.press("Enter")
+    menu = page.locator(".menu")
+    await expect(menu).to_be_visible()
+    await expect(button).to_have_attribute("aria-expanded", "true")
+    await page.keyboard.press("Escape")
+    await expect(menu).to_have_count(0)
+    await expect(button).to_be_focused()
+    # A click elsewhere closes it as well
+    await button.click()
+    await page.click("#main h1", force=True)
+    await expect(menu).to_have_count(0)
+    await page.click("#job-measurement")
+    await expect(menu).to_be_visible()
+    await page.fill(".menu-search", "ui verw")
+    await expect(page.locator(".option.at")).to_have_text("ui.verwaist")
+    await page.press(".menu-search", "Enter")
+    await expect(page.locator("#job-measurement")).to_have_text("ui.verwaist")
+    await page.click("#job-measurement")
+    await page.fill(".menu-search", "gibt es nicht")
+    await page.press(".menu-search", "Enter")
+    await expect(page.locator("#job-measurement")).to_have_text("gibt es nicht")
+    await page.click("#job-mode")
+    await page.keyboard.press("ArrowDown")
+    await page.keyboard.press("Enter")
+    await expect(page.locator("#job-mode")).to_have_attribute("data-value", "gaps")
+    await fits(page)
+    await expect(page.locator("#main")).to_contain_text("neu = alt × Faktor + Offset")
+
+
+async def span(page):
+    """Length of the time in the chart in hours."""
+    first, last = [
+        await page.evaluate(f"new Date(document.getElementById('{x}').value).getTime()")
+        for x in ("range-from", "range-to")
+    ]
+    return (last - first) / 3_600_000
+
+
+async def test_zoom_and_keys(page, data):
+    await entity(page, "Pumpe Leistung")
+    await page.click("#main .seg button:text-is('30 T')")
+    # A click on the largest value leads to it
+    await page.click(".jump:has-text('Max 9.999 W')")
+    await expect(page.locator(".value")).to_have_count(1)
+    await expect(page.locator(".value")).to_contain_text("9.999 W")
+    await expect(page.locator("#actions")).to_contain_text("1 Wert markiert")
+    assert await span(page) < 60
+    await page.keyboard.press("Escape")
+    await expect(page.locator("#actions")).to_contain_text("Fester Zeitraum")
+    await page.keyboard.press("Escape")
+    await expect(page.locator(".seg [aria-pressed=true]").last).to_have_text("30 T")
+    assert await span(page) == pytest.approx(720, abs=2)
+    plot = page.locator(".plot")
+    if page.device == "pc":
+        box = await plot.bounding_box()
+        x, y = box["x"] + box["width"] * 0.25, box["y"] + 50
+        before = await page.input_value("#range-from")
+        await page.mouse.move(x, y)
+        # Without Ctrl nothing is zoomed
+        await page.mouse.wheel(0, 30)
+        await asyncio.sleep(0.4)
+        assert await page.input_value("#range-from") == before
+        await page.locator("#main").evaluate("(node) => { node.scrollTop = 0 }")
+        await page.keyboard.down("Control")
+        for _ in range(6):
+            await page.mouse.wheel(0, -100)
+            await asyncio.sleep(0.03)
+        await page.keyboard.up("Control")
+        await expect(page.locator("#actions")).to_contain_text("Fester Zeitraum")
+        small = await span(page)
+        assert 50 < small < 120
+        # The time under the pointer stays there
+        start = await page.evaluate(
+            "new Date(document.getElementById('range-from').value).getTime()"
+        )
+        middle = start / 3_600_000 + small * 0.25
+        first = NOW // SECOND / 3600 - 720 + 180
+        assert middle == pytest.approx(first, abs=4)
+        # All of it was one step
+        await page.keyboard.press("Escape")
+        await expect(page.locator(".seg [aria-pressed=true]").last).to_have_text("30 T")
+    else:
+        # Two fingers, sent as the browser of a phone does
+        await plot.scroll_into_view_if_needed()
+        box = await plot.bounding_box()
+        session = await page.context.new_cdp_session(page)
+        y = box["y"] + 60
+
+        async def touch(kind, *shares):
+            points = [
+                {"x": box["x"] + box["width"] * s, "y": y, "id": i}
+                for i, s in enumerate(shares)
+            ]
+            await session.send(
+                "Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}
+            )
+
+        await touch("touchStart", 0.4)
+        await touch("touchStart", 0.4, 0.6)
+        for step in range(1, 6):
+            await touch("touchMove", 0.4 - step * 0.06, 0.6 + step * 0.06)
+        await touch("touchEnd", 0.1)
+        await touch("touchEnd")
+        await expect(page.locator("#actions")).to_contain_text("Fester Zeitraum")
+        assert await span(page) == pytest.approx(720 / 4, rel=0.1)
+        await fits(page)
+        await page.keyboard.press("Escape")
+        await expect(page.locator(".seg [aria-pressed=true]").last).to_have_text("30 T")
+    await page.keyboard.press("+")
+    await expect(page.locator("#actions")).to_contain_text("Fester Zeitraum")
+    assert await span(page) == pytest.approx(360, abs=2)
+    first = await page.input_value("#range-from")
+    await page.keyboard.press("ArrowLeft")
+    await expect(page.locator("#range-from")).not_to_have_value(first)
+    await page.keyboard.press("ArrowRight")
+    await expect(page.locator("#range-from")).to_have_value(first)
+    await page.keyboard.press("-")
+    await page.click("#main .seg button:text-is('24 h')")
+    await expect(page.locator(".seg [aria-pressed=true]").last).to_have_text("24 h")
+    assert await span(page) == pytest.approx(24, abs=0.1)
+    if page.device == "phone":
+        return
+    await page.fill("#search", "")
+    await page.keyboard.press("Escape")
+    title = await page.locator("#main h1").inner_text()
+    await page.keyboard.press("ArrowDown")
+    await expect(page.locator("#main h1")).not_to_have_text(title)
+    await page.keyboard.press("ArrowUp")
+    await expect(page.locator("#main h1")).to_have_text(title)
+    await page.keyboard.press("/")
+    await expect(page.locator("#search")).to_be_focused()
+    # Typing is typing
+    await page.keyboard.type("+-")
+    await expect(page.locator("#search")).to_have_value("+-")
+    await page.fill("#search", "")
+
+
+async def test_compare(page, app, ha, influx, data):
+    other = f"sensor.ui_twin_{page.device}"
+    name = f"Zwilling {page.device}"
+    start = NOW - 30 * DAY * SECOND
+    lines = [
+        f"{tags(other)} value={(i % 24 + 100) / 1000!r} {start + i * HOUR}"
+        for i in range(30 * 24 - 2)
+    ]
+    await write(influx, lines)
+    await ha.state(other, 0.12, friendly_name=name, unit_of_measurement="kW")
+    await app.enable(other)
+    await page.reload()
+    await entity(page, "Pumpe Leistung")
+    await page.click("#main .seg button:text-is('7 T')")
+    await page.click("#main button:text-is('Vergleichen')")
+    await pick(page, "#compare-other", other)
+    await expect(page.locator(".legend")).to_contain_text(name)
+    await expect(page.locator(".plot")).to_have_count(2)
+    await expect(page.locator(".compare")).to_contain_text("Abweichung im Mittel")
+    await expect(page.locator(".compare .note")).to_contain_text("Mit Faktor 1000 passt")
+    await fits(page)
+    # It follows the time of the chart
+    await page.click("#main .seg button:text-is('30 T')")
+    await expect(page.locator(".compare")).to_contain_text("vergl")
+    await page.click(".compare .seg button:text-is('Datenbank')")
+    await pick(page, "#compare-database", OTHER)
+    await pick(page, "#compare-measurement", "alt.pumpe")
+    await page.click("#main .seg button:text-is('7 T')")
+    await expect(page.locator(".compare .hint")).to_contain_text("nicht beide")
+    await page.click(".compare .seg button:text-is('Messreihe')")
+    await pick(page, "#compare-measurement", other)
+    await page.click(".compare .note .btn")
+    await expect(page.locator("#main h1")).to_have_text("Daten übernehmen")
+    await expect(page.locator("#job-factor")).to_have_value("1000")
+    await expect(page.locator("#job-measurement")).to_have_attribute("data-value", other)
+    await area(page, "list")
+    await expect(page.locator(".compare")).to_be_visible()
+    await page.click(".compare button:text-is('Beenden')")
+    await expect(page.locator(".plot")).to_have_count(1)
+    await app.enable(other, False)
+
+
+async def test_equal_values(page, app, influx, ha):
+    entity_id = f"sensor.ui_states_{page.device}"
+    name = f"Zustand {page.device}"
+    start = NOW - 20 * DAY * SECOND
+    lines = [
+        f'{tags(entity_id)} state="{("Auto", "Hand")[i // 500 % 2]}" '
+        f"{start + i * 60 * SECOND}"
+        for i in range(4000)
+    ]
+    await write(influx, lines)
+    before = await rows(influx, entity_id)
+    await ha.state(entity_id, "Auto", friendly_name=name)
+    await app.enable(entity_id)
+    await page.reload()
+    await entity(page, name)
+    await page.click(".inspector .row:has-text('Alte Werte verdichten') button")
+    await expect(page.locator("#main h1")).to_have_text("Alte Werte verdichten")
+    await pick(page, "#job-days", 7)
+    await pick(page, "#job-seconds", 3600)
+    await expect(page.locator("#main .switch")).to_have_attribute("aria-checked", "true")
+    await confirm(page, "Aus 4.000 Werten werden")
+    await expect(page.locator("#main")).to_contain_text("gleiche Werte nur alle 1 h")
+    left = [r for r in await rows(influx, entity_id) if r[0] < NOW - DAY * SECOND]
+    assert len(left) < 100
+    await undo(page)
+    left = [r for r in await rows(influx, entity_id) if r[0] < NOW - DAY * SECOND]
+    assert left == before
+    await page.click("#main button:text-is('Beenden')")
+    # The other method only offers numbers
+    await page.click("#main .seg button:text-is('Mittelwert')")
+    await expect(page.locator("#job-entity")).to_have_attribute("data-value", "")
+    await fits(page)
+
+    # A number for every text of the whole series
+    await job(page, "Zahlen zu Texten")
+    await pick(page, "#job-entity", entity_id)
+    line = page.locator("#main .row:has(label:text-is('Hand')) input")
+    await line.fill("5")
+    await line.press("Tab")
+    await confirm(page, "2.000 Werte bekommen eine neue Zahl")
+    values = {
+        dict(f)["state"]: dict(f).get("value")
+        for _, _, f in await rows(influx, entity_id)
+    }
+    assert values["Hand"] == 5
+    await undo(page)
+
+
+async def test_keep_measurement(page, app, influx):
+    name = f"ui.fremd_{page.device}"
+    await write(influx, [f"{name} value=1 {NOW}"])
+    await job(page, "Messreihen löschen")
+    await page.click(f"#main label:has-text('{name}') button:text-is('Behalten')")
+    line = page.locator(f"#main div.row:has-text('{name}')")
+    await expect(line.locator("button")).to_have_text("Freigeben")
+    await expect(page.locator(f"#main label:has-text('{name}')")).to_have_count(0)
+    await fits(page)
+    await line.locator("button").click()
+    await expect(page.locator(f"#main label:has-text('{name}')")).to_have_count(1)
+
+
+async def test_step_rule_of_an_entity(page, app, ha, data):
+    await entity(page, "Pumpe Leistung")
+    await page.select_option("#rule-mode", '"all"')
+    await expect(page.locator("#rule-repeat_min")).to_be_visible()
+    await page.select_option("#rule-repeat_min", "5")
+    await page.select_option("#rule-hold_min", "1")
+
+    async def saved():
+        found = (await app.get(f"entities/{data}"))["rules"]
+        return (found.get("hold_min"), found.get("mode")) == (1, "all")
+
+    await wait_for(saved)
+    await page.click("button:text-is('Alles auf Vorgabe')")
+    entity_id = f"sensor.ui_date_{page.device}"
+    name = f"Termin {page.device}"
+    await ha.state(entity_id, "2026-12-31T17:00:00+00:00", friendly_name=name)
+    await app.enable(entity_id)
+    await page.reload()
+    await entity(page, name)
+    await page.select_option("#rule-store", "time")
+    await expect(page.locator(".inspector code")).to_contain_text("value=1798736400000")
+    await page.click(".note button:text-is('Nachtragen')")
+    await confirm(page, "eine neue Zahl")
+
+
 async def test_running_job_and_problem(page, app, influx, ha):
     """Progress, cancel, and what the page says when the database is away."""
     entity_id = f"sensor.ui_long_{page.device}"
@@ -466,8 +747,8 @@ async def test_running_job_and_problem(page, app, influx, ha):
     await write(influx, [f"{tags(entity_id)} value={i % 97} {start + i * 20 * SECOND}"
                          for i in range(count)])  # fmt: skip
     await job(page, "Alte Werte verdichten")
-    await page.select_option("#job-entity", entity_id)
-    await page.select_option("#job-days", "7")
+    await pick(page, "#job-entity", entity_id)
+    await pick(page, "#job-days", "7")
     await expect(page.locator("#job-go")).to_be_enabled()
     await page.click("#job-go")
     await expect(page.locator("#jobbar progress")).to_be_visible()
@@ -508,6 +789,15 @@ async def test_direct_link(browser, app, data):
     frame = page.frame_locator("iframe")
     await expect(frame.locator("#main h1")).to_have_text("Pumpe Leistung")
     await expect(frame.locator("#menu")).to_be_visible()
+    # The dialog with the details opens in the frame around the app
+    await page.evaluate(
+        """() => { const home = document.createElement('home-assistant');
+        home.addEventListener('hass-more-info',
+            (e) => { document.title = `Details ${e.detail.entityId}`; });
+        document.body.append(home) }"""
+    )
+    await frame.locator("button:text-is('Details in Home Assistant')").click()
+    await expect(page).to_have_title(f"Details {data}")
     await frame.locator("button:text-is('Verlauf in Home Assistant')").click()
     await expect(page).to_have_title(re.compile("navigate"))
     assert json.loads(await page.title())["path"] == f"/history?entity_id={data}"

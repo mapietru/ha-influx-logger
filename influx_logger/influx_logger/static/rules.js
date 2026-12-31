@@ -11,16 +11,17 @@ const changesOnly = (d, get) => get("mode") === "changes";
 export const STORE = {
   number: { auto: "Zahl", text: "Nur Text" },
   pair: { auto: "Zahl und Text", number: "Nur Zahl (1/0)", text: "Nur Text", bool: "Boolean (true/false)" },
-  text: { auto: "Text und Zahl", number: "Nur Zahl", text: "Nur Text" },
+  text: { auto: "Text und Zahl", number: "Nur Zahl", text: "Nur Text", time: "Text und Unix-Zeit (ms)" },
 };
 
 // none: value without any setting. unit: any other number can be entered.
 export const RULES = [
   { group: "Schreiben", key: "mode", name: "Wann", none: "changes", options: [["changes", "Bei Änderung"], ["all", "Jeder Empfang"]], help: "Nur wenn sich etwas ändert, oder auch gleiche Werte" },
-  { group: "Schreiben", key: "repeat_min", name: "Gleichen Wert wiederholen", none: 0, options: [[0, "nie"], [10], [60], [360], [1440]], text: (n) => `nach ${minutes(n)}`, unit: "Minuten", when: changesOnly, help: "Damit Grafana auch bei Ruhe einen Punkt findet" },
+  { group: "Schreiben", key: "repeat_min", name: "Gleichen Wert wiederholen", none: 0, options: [[0, "nie"], [1], [5], [10], [60], [360], [1440]], text: (n) => `nach ${minutes(n)}`, unit: "Minuten", help: "Damit Grafana auch bei Ruhe einen Punkt findet" },
   { group: "Schreiben", key: "min_delta", name: "Kleinste Änderung", none: 0, options: [[0, "jede"], [0.1], [0.5], [1], [5]], unit: "", when: (d, get) => (d === null || isNumber(d)) && changesOnly(d, get), help: "Kleinere Änderungen werden nicht geschrieben" },
   { group: "Schreiben", key: "block_s", name: "Höchstens ein Wert", none: 0, options: [[0, "ohne Grenze"], [5], [10], [30], [60]], text: (n) => (n >= 60 && n % 60 === 0 ? `alle ${german(n / 60)} min` : `alle ${german(n)} s`), unit: "Sekunden", help: "Bremst Entitäten, die sehr oft senden" },
-  { group: "Schreiben", key: "hold_min", name: "Stufe statt Schräge", none: 10, options: [[0, "aus"], [1], [10], [60]], text: (n) => `nach ${minutes(n)}`, unit: "Minuten", when: (d) => d === null, help: "Nach so langer Ruhe wird der alte Wert direkt vor der Änderung noch einmal geschrieben. Sonst zeichnet Grafana eine schräge Linie." },
+  { group: "Schreiben", key: "hold_min", name: "Stufe statt Schräge", none: 10, options: [[0, "aus"], [1], [10], [60]], text: (n) => `nach ${minutes(n)}`, unit: "Minuten", when: (d) => d === null || isNumber(d), help: "Nach so langer Ruhe wird der alte Wert direkt vor der Änderung noch einmal geschrieben. Sonst zeichnet Grafana eine schräge Linie. Bei Schaltern und Texten mit Zahl immer." },
+  { group: "Schreiben", key: "hold_min", name: "Stufe statt Schräge", none: 10, options: [[0, "aus"], [10, "bei jeder Änderung"]], text: () => "bei jeder Änderung", when: (d) => d !== null && !isNumber(d), help: "Der alte Wert wird direkt vor der Änderung noch einmal geschrieben. Sonst zeichnet Grafana eine schräge Linie." },
   { group: "Speichern", key: "store_switch", name: "Ein/Aus speichern als", none: "auto", options: Object.entries(STORE.pair), when: (d) => d === null, help: "Schalter, Kontakte und andere mit zwei Zuständen" },
   { group: "Speichern", key: "attributes", name: "Attribute", none: "none", options: [["none", "Keine"], ["all", "Alle"]], when: (d) => d === null, help: "Für neue Entitäten. Einzelne wählst du bei der Entität." },
   { group: "Speichern", key: "decimals", name: "Runden", options: [[0, "ganze Zahl"], [1], [2], [3]], text: (n) => `${n} Nachkommastelle${n === 1 ? "" : "n"}`, empty: "nicht runden", when: (d) => d !== null && isNumber(d), help: "Nachkommastellen in InfluxDB" },
@@ -85,7 +86,7 @@ export function summary(d) {
   if (!d.on) return "Wird nicht aufgezeichnet.";
   const value = get(d.rules, d.defaults);
   const parts = [value("mode") === "all" ? "Schreibt jeden Empfang" : value("min_delta") && isNumber(d) ? `Schreibt Änderungen ab ${german(value("min_delta"))}${d.unit ? ` ${d.unit}` : ""}` : "Schreibt jede Änderung"];
-  if (value("mode") !== "all" && value("repeat_min")) parts.push(`wiederholt gleiche Werte nach ${minutes(value("repeat_min"))}`);
+  if (value("repeat_min")) parts.push(`wiederholt gleiche Werte nach ${minutes(value("repeat_min"))}`);
   if (value("block_s")) parts.push(`höchstens ${textOf(RULES.find((r) => r.key === "block_s"), value("block_s"))}`);
   if (d.counter || value("zero") || value("max_jump")) parts.push("hält unmögliche Sprünge zurück");
   return `${parts.join(", ")}.`;

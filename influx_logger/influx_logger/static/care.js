@@ -6,7 +6,7 @@ import { go, renderPage } from "./app.js";
 import { journalRow, loadValues } from "./entity.js";
 import { loadEntities } from "./list.js";
 import { $, state } from "./state.js";
-import { amount, amountOf, block, button, choice, encoded, german, headline, icon, note, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
+import { amount, amountOf, block, button, duration, encoded, german, headline, icon, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
 import { api, el, formatNumber, formatTime, formatValue, nsToMs, parseNumber, toInput } from "./util.js";
 
 const DAY = 86400000;
@@ -19,14 +19,17 @@ export function ageText(days) {
   return days === 1 ? "ab 1 Tag" : `ab ${days} Tagen`;
 }
 
+// What a rule for old values does
+export const condenseText = (r) => `${ageText(r.days)}, ${r.method === "equal" ? `gleiche Werte nur alle ${duration(r.seconds)}` : `auf ${duration(r.seconds)}`}`;
+
 // --- fields of the forms ------------------------------------------------------
 
-const entityOptions = (filter = () => true) => state.entities.filter((e) => e.on && filter(e)).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name]);
+const entityOptions = (filter = () => true) => state.entities.filter((e) => e.on && filter(e)).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name, e.id]);
 
 function pickEntity(f, title, options, extra = "") {
   // An entity that is not recorded can be opened from its page as well
-  const known = !f.entity || options.some(([id]) => id === f.entity) ? options : [[f.entity, nameOf(f.entity)], ...options];
-  return row(title, f.entity || extra, choice(known, f.entity, (entity) => change({ entity, field: "", points: null }), { id: "job-entity" }), { label: "job-entity" });
+  const known = !f.entity || options.some(([id]) => id === f.entity) ? options : [[f.entity, nameOf(f.entity), f.entity], ...options];
+  return row(title, f.entity || extra, picker(known, f.entity, (entity) => change({ entity, field: "", points: null }), { id: "job-entity" }), { label: "job-entity" });
 }
 
 function numberRow(f, key, title, sub, placeholder = "") {
@@ -36,13 +39,15 @@ function numberRow(f, key, title, sub, placeholder = "") {
   return row(title, sub, input, { label: id });
 }
 
-// A long list of names to choose from while typing
-function nameRow(f, key, title, sub, names) {
+// A long list of names, a name that is not in it can be typed
+function nameRow(f, key, title, sub, names, empty = "Name wählen oder tippen") {
   const id = `job-${key}`;
-  const input = textInput(f[key], names ? "Name wählen oder tippen" : "wird geladen", { id, list: `${id}-list`, class: "long" });
-  input.addEventListener("change", run(() => change({ [key]: input.value.trim(), ...(key === "measurement" && { sourceField: "", fields: null }) })));
-  return [row(title, sub, input, { label: id, cls: "wide" }), el("datalist", { id: `${id}-list` }, (names ?? []).map((name) => el("option", { value: name })))];
+  const pick = (name) => change({ [key]: name, ...(key === "measurement" && { sourceField: "", fields: null }) });
+  return row(title, sub, picker((names ?? []).map((name) => [name, name]), f[key] ?? "", pick, { id, free: true, cls: "long", empty: names ? empty : "wird geladen" }), { label: id, cls: "wide" });
 }
+
+const FORMULA = "neu = alt × Faktor + Offset";
+const formulaRows = (f) => [numberRow(f, "factor", "Faktor", "Zum Beispiel 0,001 von Wh nach kWh"), numberRow(f, "offset", "Offset", FORMULA)];
 
 const switchRow = (f, key, title, sub) => row(title, sub, toggleSwitch(Boolean(f[key]), title, () => change({ [key]: !f[key] })));
 
@@ -74,7 +79,7 @@ export const JOBS = {
         other ? [
           switchRow(f, "server", "Anderer Server", "Sonst der gleiche wie unter Vorgaben"),
           f.server ? [text("url", "Adresse", { placeholder: "http://192.168.1.10:8086", inputmode: "url" }), text("username", "Benutzer"), text("password", "Passwort", { type: "password", autocomplete: "new-password" })] : null,
-          f.databases ? row("Datenbank", "", choice([["", "Bitte wählen"], ...f.databases.map((x) => [x, x])], f.database, (database) => change({ database, measurement: "", names: null, fields: null }), { id: "job-database" }), { label: "job-database" })
+          f.databases ? row("Datenbank", "", picker([["", "Bitte wählen"], ...f.databases.map((x) => [x, x])], f.database, (database) => change({ database, measurement: "", names: null, fields: null }), { id: "job-database" }), { label: "job-database" })
             : row("Datenbank", "", button("Datenbanken lesen", async () => {
               const { databases } = await api("explore", "POST", { connection: f.server ? { url: f.url, username: f.username, password: f.password } : {} });
               if (!databases.length) throw new Error("Der Benutzer sieht dort keine Datenbank.");
@@ -83,14 +88,13 @@ export const JOBS = {
         ] : null,
         f.source === "own" || (other && f.database) ? [
           nameRow(f, "measurement", "Quelle", "Name in InfluxDB", f.names),
-          f.fields?.length > 1 ? row("Feld", "Aus welchem Feld der Wert kommt", choice([["", "automatisch"], ...f.fields.map((x) => [x, x])], f.sourceField, (sourceField) => change({ sourceField }), { id: "job-field" }), { label: "job-field" }) : null,
+          f.fields?.length > 1 ? row("Feld", "Aus welchem Feld der Wert kommt", picker([["", "automatisch"], ...f.fields.map((x) => [x, x])], f.sourceField, (sourceField) => change({ sourceField }), { id: "job-field" }), { label: "job-field" }) : null,
         ] : null,
         f.source === "csv" ? csvRows(f) : null,
         f.source === "statistics" ? statisticRows(f) : null,
         pickEntity(f, "Ziel", [["", "Bitte wählen"], ...entityOptions()], "Entität, deren Verlauf ergänzt wird"),
-        row("Was gilt, wo beide Werte haben", "", choice([["before", "Nur die Zeit davor"], ["gaps", "Davor, danach und Lücken ab 3 h"], ["replace", "Quelle ersetzt Ziel"]], f.mode, (mode) => change({ mode }), { id: "job-mode" }), { label: "job-mode" }),
-        numberRow(f, "factor", "Malnehmen mit", "Zum Beispiel 0,001 von Wh nach kWh"),
-        numberRow(f, "offset", "Danach dazuzählen", "Sonst 0"),
+        row("Was gilt, wo beide Werte haben", "", picker([["before", "Nur die Zeit davor"], ["gaps", "Davor, danach und Lücken ab 3 h"], ["replace", "Quelle ersetzt Ziel"]], f.mode, (mode) => change({ mode }), { id: "job-mode" }), { label: "job-mode" }),
+        formulaRows(f),
         f.source === "own" || other ? switchRow(f, "attributes", "Attribute mitnehmen", "Auch die anderen Felder der Quelle") : null,
       ];
     },
@@ -112,7 +116,7 @@ export const JOBS = {
     preview: (f, p) => [
       legendChart(p) || noChart(),
       p.checks.map((c) => row(c.text, c.detail, icon(c.ok === false ? "alert-circle-outline" : c.ok ? "check-circle-outline" : "alert-circle-outline"), { cls: c.ok === false ? "bad" : c.ok ? "good" : "" })),
-      p.factor_hint ? note(p.factor_hint === 1 ? "Ohne Faktor passen beide zusammen." : `Mit dem Faktor ${german(p.factor_hint)} passen beide zusammen.`, button("Einsetzen", () => change({ factor: p.factor_hint }), "main")) : null,
+      p.factor_hint ? note(p.factor_hint === 1 ? "Mit dem Faktor 1 passen beide zusammen." : `Mit dem Faktor ${german(p.factor_hint)} passen beide zusammen.`, button("Einsetzen", () => change({ factor: p.factor_hint }), "main")) : null,
     ],
     effect(f, p) {
       if (f.source === "csv" && p.names?.length > 1 && !f.only) return { text: "In der Datei stehen mehrere Reihen. Bitte links eine wählen." };
@@ -121,37 +125,74 @@ export const JOBS = {
     },
   },
   condense: {
-    icon: "arrow-collapse-vertical", title: "Alte Werte verdichten", text: "Viele Einzelwerte zu Mittelwerten zusammenfassen", go: "Verdichten",
-    start: () => ({ entity: "", days: 365, seconds: 300, rule: false }),
-    form: (f) => [
-      pickEntity(f, "Entität", [["", "Alle aufgezeichneten Zahlen"], ...entityOptions(isNumber)]),
-      row("Werte", "Neuere bleiben unverändert", choice([...new Set([...AGES, f.days])].sort((a, b) => a - b).map((days) => [String(days), ageText(days)]), String(f.days), (days) => change({ days: Number(days) }), { id: "job-days" }), { label: "job-days" }),
-      row("Zusammenfassen auf", "Mittelwert nach Zeit, dazu logger_min und logger_max. Zähler behalten ihren Stand.", choice([["60", "1 min"], ["300", "5 min"], ["900", "15 min"], ["3600", "1 h"]], String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" }),
-      switchRow(f, "rule", "Künftig automatisch", "Jede Nacht für Werte, die so alt geworden sind"),
-      state.condensed.length ? [el("h3", {}, "Läuft schon automatisch"), state.condensed.map((r) => row(nameOf(r.id), `${ageText(r.days)} auf ${r.seconds / 60} min`, button("Beenden", async () => {
-        await api("condense/stop", "POST", { id: r.id });
-        state.condensed = await api("condense");
-        renderPage();
-      })))] : null,
-    ],
-    body: (f) => ({ entity: f.entity, days: f.days, seconds: f.seconds, rule: f.rule }),
+    icon: "arrow-collapse-vertical", title: "Alte Werte verdichten", text: "Mittelwerte bilden oder gleiche Werte entfernen", go: "Verdichten",
+    start: () => ({ entity: "", days: 365, method: "mean", seconds: 300, rule: false }),
+    form(f) {
+      const equal = f.method === "equal";
+      return [
+        el("div", { class: "row wide" }, segments([["mean", "Mittelwert", "Für Messwerte und Zähler"], ["equal", "Gleiche Werte entfernen", "Für alles, auch Schalter und Texte"]], f.method, (method) => change({ method, seconds: method === "equal" ? 600 : 300, entity: method === "mean" && !entityOptions(isNumber).some(([id]) => id === f.entity) ? "" : f.entity }), "Verfahren")),
+        equal ? el("p", { class: "hint" }, "Von gleichen Werten hintereinander bleiben der erste und der letzte: aus 000000111111 wird 0011. Kein Wert wird verändert.") : null,
+        pickEntity(f, "Entität", [["", equal ? "Alle aufgezeichneten" : "Alle aufgezeichneten Zahlen"], ...entityOptions(equal ? undefined : isNumber)]),
+        row("Werte", "Neuere bleiben unverändert", picker([...new Set([...AGES, f.days])].sort((a, b) => a - b).map((days) => [String(days), ageText(days)]), String(f.days), (days) => change({ days: Number(days) }), { id: "job-days" }), { label: "job-days" }),
+        equal
+          ? row("Mindestens ein Wert alle", "Damit in Grafana keine Lücken entstehen. Größere Pausen bleiben, wie sie sind.", picker([60, 300, 600, 1800, 3600, 21600, 86400].map((n) => [String(n), duration(n)]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" })
+          : row("Zusammenfassen auf", "Mittelwert nach Zeit, dazu logger_min und logger_max. Zähler behalten ihren Stand.", picker([15, 30, 60, 300, 900, 3600].map((n) => [String(n), duration(n)]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" }),
+        switchRow(f, "rule", "Künftig automatisch", "Jede Nacht für Werte, die so alt geworden sind"),
+        state.condensed.length ? [el("h3", {}, "Läuft schon automatisch"), state.condensed.map((r) => row(nameOf(r.id), condenseText(r), button("Beenden", async () => {
+          await api("condense/stop", "POST", { id: r.id });
+          state.condensed = await api("condense");
+          renderPage();
+        })))] : null,
+      ];
+    },
+    body: (f) => ({ entity: f.entity, days: f.days, method: f.method, seconds: f.seconds, rule: f.rule }),
     preview: (f, p) => [
-      p.charts.length ? [el("h3", {}, `Beispiel: ${nameOf(p.example)}`), legendChart(p)] : el("p", { class: "none" }, p.before ? "Diese Werte sind schon so dicht oder dünner." : "So alte Werte gibt es noch nicht."),
-      p.before ? bars([{ name: "vorher", count: p.before }, { name: "danach", count: p.after }]) : null,
+      p.charts.length ? [el("h3", {}, `Beispiel: ${nameOf(p.example)}`), legendChart(p) || el("p", { class: "hint" }, "Texte ohne Zahl haben keine Kurve.")] : el("p", { class: "none" }, !p.before ? "So alte Werte gibt es noch nicht." : f.method === "equal" ? "Hier gibt es keine überflüssigen gleichen Werte." : "Diese Werte sind schon so dicht oder dünner."),
+      p.before ? bars([{ name: "vorher", count: p.before }, { name: p.estimated ? "danach, etwa" : "danach", count: p.after }]) : null,
+      p.estimated ? el("p", { class: "hint" }, "Geschätzt aus Stichproben, bei so vielen Werten dauert das Zählen zu lange.") : null,
       p.affected.length > 1 ? [el("h3", {}, "Am meisten"), p.affected.slice(0, 8).map((x) => row(nameOf(x.id), "", value(`${formatNumber(x.before)} → ${formatNumber(x.after)}`)))] : null,
     ],
     effect(f, p) {
       const less = p.before > p.after;
       if (!less && !f.rule) return { text: "Es gibt nichts zu verdichten." };
-      return { ok: true, go: less ? "Verdichten" : "Einrichten", text: [less ? el("b", {}, `Aus ${formatNumber(p.before)} Werten werden ${formatNumber(p.after)}. `) : "Jetzt gibt es nichts zu verdichten. ", less ? "Eine Sicherung bleibt 30 Tage. " : "", f.rule ? "Danach läuft es nachts von selbst." : ""] };
+      return { ok: true, go: less ? "Verdichten" : "Einrichten", text: [less ? el("b", {}, `Aus ${formatNumber(p.before)} Werten werden ${p.estimated ? "etwa " : ""}${formatNumber(p.after)}. `) : "Jetzt gibt es nichts zu verdichten. ", less ? "Eine Sicherung bleibt 30 Tage. " : "", f.rule ? "Danach läuft es nachts von selbst." : ""] };
     },
+  },
+  map: {
+    icon: "tune", title: "Zahlen zu Texten", text: "Allen gespeicherten Texten einer Reihe eine Zahl geben", go: "Zahlen eintragen",
+    start: () => ({ entity: "", numbers: {} }),
+    form(f) {
+      const p = state.job.preview;
+      if (f.numbersOf !== f.entity) Object.assign(f, { numbersOf: f.entity, numbers: {} });
+      const line = ({ text, number, count }, i) => {
+        const input = textInput(german(text in f.numbers ? f.numbers[text] : number), "nur Text", { id: `job-text-${i}`, inputmode: "decimal" });
+        input.addEventListener("change", run(() => change({ numbers: { ...f.numbers, [text]: parseNumber(input.value) } })));
+        return row(text, amount(count), input, { label: `job-text-${i}` });
+      };
+      return [
+        pickEntity(f, "Entität", [["", "Bitte wählen"], ...entityOptions((e) => !isNumber(e))]),
+        f.entity && p?.texts?.length ? [el("h3", {}, "Texte in der Datenbank"), p.texts.map(line)] : null,
+        p?.more ? el("p", { class: "hint" }, "Gezeigt sind die ersten 100 Texte.") : null,
+        p?.dates ? el("p", { class: "hint" }, "Jedes Datum bekommt seine Unix-Zeit in Millisekunden, der Text bleibt.") : null,
+      ];
+    },
+    body(f) {
+      if (!f.entity) return "Bitte eine Entität wählen.";
+      return { entity: f.entity, numbers: f.numbersOf === f.entity ? f.numbers : {} };
+    },
+    preview: (f, p) => (p.dates ? el("p", { class: "none" }, p.count ? `${amountOf(p.count)} fehlt die Unix-Zeit.` : "Alle haben schon ihre Unix-Zeit.") : [
+      bars(p.texts.slice(0, 12).map((x) => ({ name: x.text, count: x.count }))),
+      p.texts.filter((x) => x.wrong).map((x) => row(x.text, `bekommt die Zahl ${german(x.number)}`, value(amount(x.wrong)))),
+      el("p", { class: "hint" }, "Texte ohne Zahl bleiben, wie sie sind. Die Zahlen gelten ab dann auch für neue Werte."),
+    ]),
+    effect: (f, p) => (p.count ? { ok: true, text: [el("b", {}, `${amount(p.count)} ${p.count === 1 ? "bekommt" : "bekommen"} eine neue Zahl. `), "Der Text bleibt, eine Sicherung bleibt 30 Tage."] } : { text: "Trage Zahlen ein. Zurzeit gibt es nichts zu ändern." }),
   },
   outliers: {
     icon: "chart-scatter-plot", title: "Ausreißer suchen", text: "Unmögliche Werte finden und entfernen", go: "Entfernen",
     start: () => ({ entity: "", days: 30, low: null, high: null, jump: null }),
     form: (f) => [
       pickEntity(f, "Entität", [["", "Bitte wählen"], ...entityOptions(isNumber)]),
-      row("Zeitraum", "", choice([["1", "Letzter Tag"], ["30", "Letzte 30 Tage"], ["365", "Letzte 12 Monate"], ["0", "Alles"]], String(f.days), (days) => change({ days: Number(days), points: null }), { id: "job-days" }), { label: "job-days" }),
+      row("Zeitraum", "", picker([["1", "Letzter Tag"], ["30", "Letzte 30 Tage"], ["365", "Letzte 12 Monate"], ["0", "Alles"]], String(f.days), (days) => change({ days: Number(days), points: null }), { id: "job-days" }), { label: "job-days" }),
       numberRow(f, "low", "Kleinster möglicher Wert", "Alles darunter ist ein Ausreißer", "ohne Grenze"),
       numberRow(f, "high", "Größter möglicher Wert", "Alles darüber ist ein Ausreißer", "ohne Grenze"),
       numberRow(f, "jump", "Größter möglicher Sprung", "Findet Spitzen, die innerhalb von 10 min zurückkommen", "nicht prüfen"),
@@ -194,11 +235,11 @@ export const JOBS = {
       text.addEventListener("change", run(() => change({ value: text.value })));
       return [
         pickEntity({ ...f, fields: null }, "Entität", [["", "Bitte wählen"], ...entityOptions()]),
-        f.fields?.length ? row("Wert oder Attribut", "", choice([["", "Wert"], ...f.fields.map((x) => [x, x])], f.field, (field) => change({ field }), { id: "job-field" }), { label: "job-field" }) : null,
+        f.fields?.length ? row("Wert oder Attribut", "", picker([["", "Wert"], ...f.fields.map((x) => [x, x])], f.field, (field) => change({ field }), { id: "job-field" }), { label: "job-field" }) : null,
         time("from", "Von"), time("to", "Bis"),
         el("div", { class: "row wide" }, segments([["delete", "Löschen"], ["set", "Setzen auf"], ["scale", "Umrechnen"]], f.action, (action) => change({ action }), "Was tun")),
         f.action === "set" ? row("Neuer Wert", "Für alle Werte dieser Zeit", text, { label: "job-value" }) : null,
-        f.action === "scale" ? [numberRow(f, "factor", "Malnehmen mit", ""), numberRow(f, "offset", "Danach dazuzählen", "")] : null,
+        f.action === "scale" ? formulaRows(f) : null,
       ];
     },
     body(f) {
@@ -210,7 +251,7 @@ export const JOBS = {
     preview: (f, p) => legendChart(p, { brush: { mark: [f.from, f.to], start: () => {}, change: (mark) => (mark ? change({ from: Math.floor(mark[0]), to: Math.ceil(mark[1]) }) : renderPage()) } }) || noChart(),
     effect(f, p) {
       if (!p.count) return { text: "In dieser Zeit gibt es keine Werte." };
-      if (f.action === "scale" && (f.factor ?? 1) === 1 && !f.offset) return { text: "Trage ein, womit gerechnet wird." };
+      if (f.action === "scale" && (f.factor ?? 1) === 1 && !f.offset) return { text: "Trage Faktor oder Offset ein." };
       return { ok: true, danger: f.action === "delete", go: f.action === "delete" ? "Löschen" : "Ändern", text: el("b", {}, `${amount(p.count)} ${p.count === 1 ? "wird" : "werden"} ${f.action === "delete" ? "gelöscht" : "geändert"}.`) };
     },
   },
@@ -222,10 +263,16 @@ export const JOBS = {
       const all = state.measurements;
       const line = (m) => el("label", { class: "row" },
         el("input", { type: "checkbox", checked: chosen.has(m.name), onchange: run((event) => change({ names: event.target.checked ? [...f.names, m.name] : f.names.filter((x) => x !== m.name) })) }),
-        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)));
+        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)),
+        m.entity || chosen.has(m.name) ? null : button("Behalten", async () => {
+          await api("measurements/keep", "POST", { name: m.name, on: true });
+          state.measurements = await api("measurements");
+          renderPage();
+        }, "text", { title: "Schreibt jemand anderes, nie zum Löschen anbieten" }));
       const search = el("input", { id: "job-query", type: "search", value: f.query, placeholder: "Suchen, auch nach aufgezeichneten", "aria-label": "Messreihe suchen", oninput: (event) => { f.query = event.target.value; renderPage(); } });
       if (!all) return el("p", { class: "none" }, "Messreihen werden gelesen.");
-      const found = all.filter((m) => !chosen.has(m.name) && m.name.toLowerCase().includes(words) && (words || !m.entity));
+      const found = all.filter((m) => !chosen.has(m.name) && !m.keep && m.name.toLowerCase().includes(words) && (words || !m.entity));
+      const kept = all.filter((m) => m.keep);
       return [
         switchRow(f, "backup", "Sicherung behalten", "30 Tage lang rückgängig zu machen. Ohne Sicherung geht es schneller und endgültig."),
         f.names.length ? [el("h3", {}, "Ausgewählt"), f.names.map((name) => line(all.find((m) => m.name === name) ?? { name, last: "0" }))] : null,
@@ -233,6 +280,11 @@ export const JOBS = {
         el("div", { class: "row wide" }, search),
         found.slice(0, 100).map(line), found.length > 100 ? el("p", { class: "hint" }, `${found.length - 100} weitere, bitte suchen.`) : null,
         found.length ? null : el("p", { class: "hint" }, words ? "Nichts gefunden." : "Alle Messreihen gehören zu aufgezeichneten Entitäten."),
+        kept.length ? [el("h3", {}, "Behalten, vor dem Löschen geschützt"), kept.map((m) => row(m.name, `letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`, button("Freigeben", async () => {
+          await api("measurements/keep", "POST", { name: m.name, on: false });
+          state.measurements = await api("measurements");
+          renderPage();
+        }, "text")))] : null,
       ];
     },
     body: (f) => (f.names.length ? { names: f.names, backup: f.backup, stop: true } : "Wähle Messreihen aus, die weg können."),
@@ -252,10 +304,10 @@ function csvRows(f) {
   return [
     row("Datei", f.fileName ?? "Trennzeichen und Datum erkennt die App", el("label", { class: "btn main file" }, f.fileName ? "Andere wählen" : "Datei wählen", file)),
     columns ? [
-      row("Zeit steht in", "", choice(columns, String(f.time ?? p.time), (x) => change({ time: Number(x) }), { id: "job-time" }), { label: "job-time" }),
-      row("Wert steht in", "", choice(columns, String(f.value ?? p.value), (x) => change({ value: Number(x) }), { id: "job-valuecolumn" }), { label: "job-valuecolumn" }),
+      row("Zeit steht in", "", picker(columns, String(f.time ?? p.time), (x) => change({ time: Number(x) }), { id: "job-time" }), { label: "job-time" }),
+      row("Wert steht in", "", picker(columns, String(f.value ?? p.value), (x) => change({ value: Number(x) }), { id: "job-valuecolumn" }), { label: "job-valuecolumn" }),
     ] : null,
-    p?.names?.length > 1 ? row("Reihe in der Datei", "", choice([["", "Bitte wählen"], ...p.names.map((x) => [x, x])], f.only ?? "", (only) => change({ only }), { id: "job-only" }), { label: "job-only" }) : null,
+    p?.names?.length > 1 ? row("Reihe in der Datei", "", picker([["", "Bitte wählen"], ...p.names.map((x) => [x, x])], f.only ?? "", (only) => change({ only }), { id: "job-only" }), { label: "job-only" }) : null,
   ];
 }
 
@@ -264,7 +316,7 @@ function statisticRows(f) {
     f.statistics = [];
     run(async () => { f.statistics = (await api("statistics")).map((x) => x.id); renderPage(); })();
   }
-  return nameRow(f, "statistic", "Quelle", "Stundenwerte, leer: die des Ziels", f.statistics);
+  return nameRow(f, "statistic", "Quelle", "Stundenwerte aus Home Assistant", f.statistics, "die des Ziels");
 }
 
 async function upload(f, file) {

@@ -166,6 +166,14 @@ class InfluxControl:
     async def values(self, measurement):
         return [row["value"] for row in await self.rows(measurement, '"value"')]
 
+    async def changes(self, measurement, fields='"value"'):
+        """What came from Home Assistant, without steps and repetitions."""
+        if fields != "*":
+            fields += ',"logger_repeated"'
+        rows = await self.rows(measurement, fields)
+        rows = [row for row in rows if "logger_repeated" not in row]
+        return [row for row in rows if set(row) > {"time"}]
+
     async def write(self, line):
         async with self.session.post(
             INFLUX_URL + "/write",

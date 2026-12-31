@@ -43,6 +43,7 @@ gegen die aktuelle Version von Home Assistant.
 | `care.py` | Aufträge für gespeicherte Werte |
 | `sources.py`, `condense.py` | Quellen zum Übernehmen, Verdichten |
 | `guard.py`, `held.py` | Fehlwerte erkennen und zurückhalten |
+| `overview.py` | Stundenwerte für schnelle lange Graphen |
 | `stats.py` | Schreibmengen und Größe |
 | `journal.py` | Sicherung vor Eingriffen, Protokoll |
 | `web.py`, `static/` | Oberfläche |

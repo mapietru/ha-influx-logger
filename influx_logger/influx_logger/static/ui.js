@@ -57,8 +57,94 @@ export function choice(options, chosen, change, extra = {}) {
   return select;
 }
 
+// A menu with search in the look of a select, for every choice in the jobs.
+// options: [[key, text, second line]], free: a typed name counts as well.
+export function picker(options, chosen, change, { id, free, label, empty = "Bitte wählen", cls = "" } = {}) {
+  const text = options.find(([key]) => key === chosen)?.[1] ?? (chosen || empty);
+  return el("button", {
+    id, type: "button", class: `pick ${cls} ${chosen ? "" : "empty"}`, role: "combobox", "aria-haspopup": "listbox", "aria-expanded": "false", "aria-label": label, "data-value": chosen,
+    onclick: (event) => openMenu(event.currentTarget, options, chosen, change, free),
+  }, el("span", { class: "cut" }, text), icon("chevron-down"));
+}
+
+let menu = null;
+export function closeMenu(back = false) {
+  if (!menu) return;
+  const { box, anchor, outside } = menu;
+  menu = null;
+  box.remove();
+  document.removeEventListener("pointerdown", outside, true);
+  // The page may have been drawn again meanwhile
+  const button = anchor.isConnected ? anchor : $(anchor.id);
+  button?.setAttribute("aria-expanded", "false");
+  if (back) button?.focus({ preventScroll: true });
+}
+
+const MOST_SHOWN = 200;
+function openMenu(anchor, options, chosen, change, free) {
+  if (menu?.anchor === anchor) return closeMenu(true);
+  closeMenu();
+  const search = options.length > 8 || free ? el("input", { type: "search", class: "menu-search", placeholder: free ? "Suchen oder Namen eingeben" : "Suchen", "aria-label": "Suchen", autocapitalize: "off", spellcheck: "false" }) : null;
+  const list = el("div", { class: "options", role: "listbox", id: "menu-list" });
+  const box = el("div", { class: "menu", tabindex: "-1" }, search, list);
+  let shown = [], at = 0;
+  const pick = (key) => {
+    closeMenu(true);
+    if (key !== chosen) run(() => change(key))();
+  };
+  const mark = (index) => {
+    at = Math.max(0, Math.min(shown.length - 1, index));
+    [...list.children].forEach((node, i) => node.classList.toggle("at", i === at));
+    const node = list.children[at];
+    node?.scrollIntoView({ block: "nearest" });
+    (search ?? box).setAttribute("aria-activedescendant", node?.id ?? "");
+  };
+  const draw = () => {
+    const query = search?.value.trim() ?? "", words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const found = options.filter(([key, text, sub]) => words.every((word) => `${text} ${sub ?? ""} ${key}`.toLowerCase().includes(word)));
+    shown = found.slice(0, MOST_SHOWN);
+    if (free && query && !options.some(([key]) => key === query)) shown.push([query, `„${query}“ verwenden`]);
+    list.replaceChildren(...shown.map(([key, text, sub], i) => el("button", {
+      type: "button", id: `menu-${i}`, role: "option", tabindex: "-1", class: "option", "data-key": key, "aria-selected": String(key === chosen), onclick: () => pick(key),
+    }, el("span", {}, text), sub ? el("span", { class: "mut" }, sub) : null)));
+    if (found.length > MOST_SHOWN) list.append(el("p", { class: "hint" }, `${formatNumber(found.length - MOST_SHOWN)} weitere, bitte suchen.`));
+    if (!shown.length) list.append(el("p", { class: "hint" }, options.length ? "Nichts gefunden." : "Wird geladen, oder es gibt nichts."));
+    mark(words.length ? 0 : Math.max(0, shown.findIndex(([key]) => key === chosen)));
+  };
+  search?.addEventListener("input", draw);
+  box.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Escape") closeMenu(true);
+    else if (event.key === "Tab") closeMenu(true);
+    else if (event.key === "ArrowDown") mark(at + 1);
+    else if (event.key === "ArrowUp") mark(at - 1);
+    else if (event.key === "Enter") { if (shown[at]) pick(shown[at][0]); } else return;
+    event.preventDefault();
+  });
+  document.body.append(box);
+  if (matchMedia("(min-width: 821px)").matches) {
+    const place = anchor.getBoundingClientRect(), width = Math.max(place.width, 320), below = innerHeight - place.bottom - 8;
+    box.style.width = `${width}px`;
+    box.style.left = `${Math.max(8, Math.min(place.left, innerWidth - width - 8))}px`;
+    if (below >= 260 || below >= place.top) Object.assign(box.style, { top: `${place.bottom + 2}px`, maxHeight: `${Math.min(420, below)}px` });
+    else Object.assign(box.style, { bottom: `${innerHeight - place.top + 2}px`, maxHeight: `${Math.min(420, place.top - 8)}px` });
+  }
+  const outside = (event) => { if (!box.contains(event.target) && !anchor.contains(event.target)) closeMenu(); };
+  document.addEventListener("pointerdown", outside, true);
+  menu = { box, anchor, outside };
+  anchor.setAttribute("aria-expanded", "true");
+  draw();
+  // On a phone the keyboard would cover the list, it opens on demand
+  (search && matchMedia("(pointer: fine)").matches ? search : box).focus({ preventScroll: true });
+}
+
 export const textInput = (content, placeholder, extra = {}) => el("input", { type: "text", value: content ?? "", placeholder, autocapitalize: "off", spellcheck: "false", ...extra });
 
+// Length of time in words
+export function duration(seconds) {
+  for (const [size, unit] of [[86400, "Tag"], [3600, "h"], [60, "min"]]) if (seconds % size === 0) return `${german(seconds / size)} ${unit}`;
+  return `${german(seconds)} s`;
+}
 export const amount = (n) => (n === 1 ? "1 Wert" : `${formatNumber(n)} Werte`);
 export const amountOf = (n) => (n === 1 ? "1 Wert" : `${formatNumber(n)} Werten`);
 export const german = (number) => (number === undefined || number === null ? "" : String(number).replace(".", ","));

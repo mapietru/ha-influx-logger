@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.0
+
+**Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
+sie sind. Kein Auftrag startet von selbst.
+
+Neu
+
+- Vergleichen: zweite Entität, Messreihe oder Datenbank im selben Graph, mit Abweichung und
+  Vorschlag für Faktor und Offset
+- Gleiche Werte entfernen: zweite Art in „Alte Werte verdichten“, auch für Texte und Schalter,
+  einmal oder jede Nacht
+- Zahlen zu Texten: neuer Auftrag für eine ganze Reihe, mit Vorschau und Rückgängig
+- Datum als Unix-Zeit speichern, auf Wunsch auch nachträglich
+- Graph: 24 h, Zoom mit Strg und Mausrad oder zwei Fingern, Tasten zum Blättern, Zoomen und
+  Wechseln der Entität. Min und Max springen zu der Stelle
+- Auswahl mit Suche, in allen Aufträgen gleich
+- Verdichten auf 15 und 30 Sekunden, gleichen Wert nach 1 und 5 Minuten wiederholen
+- „Stufe statt Schräge“ auch je Entität einstellbar
+- Messreihen anderer Programme mit „Behalten“ vor dem Löschen schützen
+- Link zu den Details der Entität in Home Assistant
+
+Geändert
+
+- Lange Zeiträume mit vielen Millionen Werten erscheinen viel schneller, Ausreißer bleiben sichtbar
+- „Faktor“ und „Offset“ statt „Malnehmen mit“ und „Danach dazuzählen“
+- Texte und Schalter bekommen bei jeder Änderung eine Stufe, also einen Punkt mehr. Wer das nicht
+  möchte, stellt „Stufe statt Schräge“ auf „aus“
+- Sicherungen des Protokolls sind nicht mehr in Backups von Home Assistant enthalten
+- Der Filter „Neu“ ist entfallen
+
+Behoben
+
+- „Stufe statt Schräge“ und „Gleichen Wert wiederholen“ wirken jetzt auch bei „Jeder Empfang“
+- Nach langen Pausen zeichnet der Graph eine Stufe statt einer Schräge
+
 ## 0.4.0
 
 **Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie

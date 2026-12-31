@@ -111,13 +111,14 @@ export function toInput(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export const RANGES = [["h1", "1 h", "Letzte Stunde"], ["day", "Heute", "Seit Mitternacht"], ["d7", "7 T", "Letzte 7 Tage"], ["d30", "30 T", "Letzte 30 Tage"], ["m12", "1 J", "Letzte 12 Monate"], ["all", "Alles", "Vom ersten bis zum letzten Wert"]];
+export const RANGES = [["h1", "1 h", "Letzte Stunde"], ["h24", "24 h", "Letzte 24 Stunden"], ["day", "Heute", "Seit Mitternacht"], ["d7", "7 T", "Letzte 7 Tage"], ["d30", "30 T", "Letzte 30 Tage"], ["m12", "1 J", "Letzte 12 Monate"], ["all", "Alles", "Vom ersten bis zum letzten Wert"]];
 
 export function range(key, now = new Date()) {
   const y = now.getFullYear(), m = now.getMonth(), d = now.getDate();
   const ago = (days) => new Date(y, m, d - days, now.getHours(), now.getMinutes(), now.getSeconds());
   const [from, to] = {
     h1: [new Date(now.getTime() - 3600000)],
+    h24: [new Date(now.getTime() - 86400000)],
     day: [new Date(y, m, d)],
     yesterday: [new Date(y, m, d - 1), new Date(new Date(y, m, d).getTime() - 1)],
     d7: [ago(7)], d30: [ago(30)],

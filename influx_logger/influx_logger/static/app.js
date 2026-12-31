@@ -1,11 +1,11 @@
 // Frame of the page: areas, refresh and the way into Home Assistant
 
 import { carePage, carePane, follow, loadCare } from "./care.js";
-import { idle, isFixed, loadDetail, loadValues, renderEntity, select } from "./entity.js";
+import { idle, isFixed, keys, loadDetail, loadValues, renderEntity, select } from "./entity.js";
 import { listPane, loadEntities, loadSparks, renderList, selectFirst } from "./list.js";
 import { loadStatusPage, settingsPage, statusPage } from "./pages.js";
 import { $, keepView, state } from "./state.js";
-import { icon, refill, run, toast } from "./ui.js";
+import { closeMenu, icon, refill, run, toast } from "./ui.js";
 import { api, el } from "./util.js";
 
 const PAGES = [["list", "format-list-bulleted", "Entitäten"], ["care", "database-edit", "Datenpflege"], ["status", "pulse", "Status"], ["settings", "tune", "Vorgaben"]];
@@ -36,6 +36,7 @@ function renderNav() {
 
 export async function go(page) {
   const same = state.page === page;
+  closeMenu();
   state.page = page;
   if (page === "settings") [state.settings, state.proposals] = await Promise.all([api("settings"), api("numbers")]);
   if (state.page !== page) return;
@@ -98,6 +99,22 @@ export function navigate(path) {
   if (embedded) window.parent.postMessage({ type: "home-assistant/navigate", path }, window.location.origin);
   else toast("Das geht nur innerhalb von Home Assistant.");
 }
+
+// The dialog of Home Assistant with all details of an entity
+export function moreInfo(entityId) {
+  let home = null;
+  try {
+    home = embedded ? window.parent.document.querySelector("home-assistant") : null;
+  } catch {
+    // Another origin, for example without ingress
+  }
+  if (home) home.dispatchEvent(new window.parent.CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
+  else toast("Das geht nur innerhalb von Home Assistant.");
+}
+
+document.addEventListener("keydown", (event) => {
+  if (state.page === "list") keys(event);
+});
 
 // Nothing chosen yet: a wide page would be half empty
 function preselect() {

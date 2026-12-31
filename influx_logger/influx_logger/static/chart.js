@@ -10,8 +10,16 @@ function textWidth(text) {
   return Math.ceil(canvas.measureText(text).width);
 }
 
-// series: [{name, points: [[ms, number]], step}], states: texts instead of numbers.
-// marks: [[ms, number]]. brush: {mark, start, change}, marking a part of the time.
+// Values that are written only when they change: after a long pause the old
+// value was valid until the new one came, so that is a step and no slope.
+function pauseOf(points) {
+  if (points.length < 10) return 60000;
+  const gaps = points.slice(1).map(([t], i) => t - points[i][0]).sort((a, b) => a - b);
+  return Math.max(60000, 4 * gaps[gaps.length >> 1]);
+}
+
+// series: [{name, points: [[ms, number]], step, hold}], states: texts instead of numbers.
+// marks: [[ms, number]]. brush: {mark, start, change, zoom}, marking a part of the time.
 export function chart({ series, from, to, states, unit, tip, marks = [], brush, name, cls = "" }) {
   const shown = series.filter((s) => s.points.length);
   if (!shown.length) return null;
@@ -30,10 +38,13 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
   const end = Math.max(to, from + 1);
   const x = (t) => ((t - from) / (end - from)) * 100;
   const y = (number) => 100 - ((number - low) / (high - low)) * 100;
-  const path = ({ points, step }) => "M" + points.map(([t, number], i) => {
-    const [px, py] = [(x(t) * 10).toFixed(2), y(number).toFixed(2)];
-    return i && (step || states) ? `H${px}V${py}` : `${i ? "L" : ""}${px} ${py}`;
-  }).join("");
+  const path = ({ points, step, hold }) => {
+    const pause = hold ? pauseOf(points) : Infinity;
+    return "M" + points.map(([t, number], i) => {
+      const [px, py] = [(x(t) * 10).toFixed(2), y(number).toFixed(2)];
+      return i && (step || states || t - points[i - 1][0] > pause) ? `H${px}V${py}` : `${i ? "L" : ""}${px} ${py}`;
+    }).join("");
+  };
   const dot = (t, number, kind = "") => el("span", { class: `dot ${kind}`, style: `left:${x(t)}%;top:${y(number)}%` });
   const top = ticks[ticks.length - 1];
   const tickText = (number) => (number === top && unit ? `${label(number)} ${unit}` : label(number));
@@ -44,15 +55,17 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
   };
   drawBand(brush?.mark);
   const color = (s) => `c${series.indexOf(s) + 1}`;
+  const curves = svg("svg", { viewBox: "0 0 1000 100", preserveAspectRatio: "none", "aria-hidden": "true" }, ...shown.map((s) => svg("path", { d: path(s), class: color(s) })));
   const plot = el("div", { class: "plot", role: "img", "aria-label": name ?? "Verlauf" }, band,
     ticks.map((number) => el("div", { class: "tick", style: `top:${y(number)}%` }, el("span", { class: "cut" }, tickText(number)))),
-    svg("svg", { viewBox: "0 0 1000 100", preserveAspectRatio: "none", "aria-hidden": "true" }, ...shown.map((s) => svg("path", { d: path(s), class: color(s) }))),
+    curves,
     marks.map(([t, number]) => dot(t, number, "hit")), picked, hover);
 
-  const timeAt = (event) => {
+  const share = (event) => {
     const box = plot.getBoundingClientRect();
-    return from + Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) * (end - from);
+    return Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
   };
+  const timeAt = (event) => from + share(event) * (end - from);
   const nearest = (points, at) => points.reduce((best, p) => (Math.abs(p[0] - at) < Math.abs(best[0] - at) ? p : best));
   const showTip = (event) => {
     const at = timeAt(event);
@@ -66,7 +79,26 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
         el("span", { class: "mut" }, formatTime(t))));
   };
   let start = null, dragging = false;
+  // Two fingers: the times under them stay under them
+  const fingers = new Map();
+  let pinch = null;
+  const pinched = () => {
+    const [a, b] = [...fingers.values()];
+    if (Math.abs(a - b) < 0.02) return null;
+    const span = (pinch[0] - pinch[1]) / (a - b);
+    return [pinch[0] - a * span, pinch[0] + (1 - a) * span];
+  };
   plot.addEventListener("pointermove", (event) => {
+    if (pinch) {
+      if (!fingers.has(event.pointerId)) return;
+      fingers.set(event.pointerId, share(event));
+      const next = pinched();
+      if (!next || next[1] <= next[0]) return;
+      pinch.next = next;
+      const scale = (end - from) / (next[1] - next[0]);
+      curves.style.transform = `translateX(${((from - next[0]) / (next[1] - next[0])) * 100}%) scaleX(${scale})`;
+      return;
+    }
     if (start && (dragging || Math.abs(event.clientX - start.x) > 6)) {
       if (!dragging) {
         plot.setPointerCapture(event.pointerId);
@@ -83,12 +115,42 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
     plot.classList.add("brush");
     plot.addEventListener("pointerdown", (event) => {
       if (event.button) return;
+      if (event.pointerType === "touch" && brush.zoom) {
+        fingers.set(event.pointerId, share(event));
+        if (fingers.size === 2) {
+          pinch = [...fingers.values()].map((at) => from + at * (end - from));
+          start = null;
+          dragging = false;
+          hover.replaceChildren();
+          plot.classList.add("pinched");
+          brush.start();
+          return;
+        }
+      }
       start = { at: timeAt(event), x: event.clientX };
       if (event.pointerType === "mouse") event.preventDefault();
     });
+    const lift = (event) => {
+      fingers.delete(event.pointerId);
+      if (!pinch) return false;
+      const { next } = pinch;
+      pinch = null;
+      if (next) brush.zoom(...next);
+      else brush.change(null);
+      return true;
+    };
+    if (brush.zoom) {
+      plot.addEventListener("wheel", (event) => {
+        // Without the key the page scrolls as usual
+        if (!event.ctrlKey && !event.metaKey) return;
+        event.preventDefault();
+        const at = timeAt(event), factor = Math.exp(Math.max(-60, Math.min(60, event.deltaY * (event.deltaMode ? 20 : 1))) * 0.006);
+        brush.zoom(at - (at - from) * factor, at + (end - at) * factor);
+      }, { passive: false });
+    }
     // Marking a part: the list shows exactly its values. A click marks the nearest one.
     plot.addEventListener("pointerup", run(async (event) => {
-      if (!start) return;
+      if (lift(event) || !start) return;
       const { at, end: last } = start;
       start = null;
       dragging = false;
@@ -101,7 +163,7 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
       drawBand(mark);
       await brush.change(mark);
     }));
-    plot.addEventListener("pointercancel", () => { start = null; dragging = false; brush.change(null); });
+    plot.addEventListener("pointercancel", (event) => { if (lift(event)) return; start = null; dragging = false; brush.change(null); });
   }
   const axis = Math.min(150, Math.max(40, 20 + Math.max(...ticks.map((number) => textWidth(String(tickText(number)))))));
   const node = el("div", { class: `chart ${cls}`, style: `--axis:${axis}px` }, plot,

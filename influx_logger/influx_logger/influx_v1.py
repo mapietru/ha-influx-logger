@@ -235,16 +235,21 @@ class InfluxV1:
         series = results[0].get("series")
         return series[0]["values"][0][0] if series else None
 
-    async def number_before(
-        self, measurement: str, ts: int, name: str = "value"
-    ) -> float | None:
+    async def number_before(self, measurement: str, ts: int) -> float | None:
         """The number right before a moment."""
+        found = await self.point_before(measurement, ts, "value")
+        return found[1] if found else None
+
+    async def point_before(
+        self, measurement: str, ts: int, name: str
+    ) -> tuple[int, float] | None:
+        """Time and number right before a moment."""
         results = await self.query(
             f"SELECT {ident(name)} FROM {ident(measurement)} WHERE time < {int(ts)}"
             " ORDER BY time DESC LIMIT 1"
         )
         series = results[0].get("series")
-        return series[0]["values"][0][1] if series else None
+        return tuple(series[0]["values"][0]) if series else None
 
     async def _field_types(self, measurement: str) -> dict[str, str]:
         types: dict[str, str] = {}
@@ -386,7 +391,7 @@ class InfluxV1:
         # Most texts have a number too and must not count twice
         result["count"] = max(with_number, with_text)
         result["chart"] = sorted(
-            ((max(ts, start), value) for ts, value in result["chart"]),
+            ((min(max(ts, start), end), value) for ts, value in result["chart"]),
             key=lambda point: point[0],
         )
         return result
