@@ -481,7 +481,8 @@ async def test_menu(page, data):
     await expect(button).to_be_focused()
     # A click elsewhere closes it as well
     await button.click()
-    await page.click("#main h1", force=True)
+    box = await menu.bounding_box()
+    await page.mouse.click(box["x"] - 5, box["y"] + box["height"] / 2)
     await expect(menu).to_have_count(0)
     await page.click("#job-measurement")
     await expect(menu).to_be_visible()

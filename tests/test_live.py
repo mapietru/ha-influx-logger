@@ -493,9 +493,12 @@ async def test_store_as(app, ha, influx):
     entity = "binary_sensor.store"
     await ha.state(entity, "on")
     await app.enable(entity)
+    # Without the pauses there may be no room for the step (2 ms)
     await app.rules(entity, store="bool")
+    await asyncio.sleep(0.05)
     await ha.state(entity, "off")
     await app.rules(entity, store="number")
+    await asyncio.sleep(0.05)
     await ha.state(entity, "on")
     await app.rules(entity, store="text")
 
@@ -620,6 +623,7 @@ async def test_numbers_are_determined_again(app, ha, influx):
     old = {"Aus": 2, "An": 3, "Eco": 4}
     body = {"rules": {}, "measurement": None, "numbers": old}
     await app.request("PUT", f"entities/{entity}", body)
+    await asyncio.sleep(0.05)
     await ha.state(entity, "An")
     await eventually(influx, entity, [0, 2, 3])
     found = {p["id"]: p for p in await app.get("numbers")}
