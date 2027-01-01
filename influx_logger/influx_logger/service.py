@@ -183,6 +183,8 @@ class Service:
         # Entities that sent nothing for longer than allowed: {id: seconds}
         self._silent: dict[str, float] = {}
         self._problem_sent = (0.0, "")
+        # Host of the same database, if Home Assistant writes into it as well
+        self.twin = ""
         self._label_lock = asyncio.Lock()
         # Newest point per measurement at start, None until the database answers
         self._anchors: dict[str, tuple[int, Any]] | None = None
@@ -831,9 +833,24 @@ class Service:
                 if time.time() - checked > WATCH_SECONDS:
                     checked = time.time()
                     await self._find_silent()
+                    with contextlib.suppress(HomeAssistantError):
+                        await self._find_twin()
                 await self._send_problem()
             except HomeAssistantError as err:
                 _LOGGER.warning("Monitoring not possible: %s", err)
+
+    async def _find_twin(self) -> None:
+        """Does the InfluxDB integration of Home Assistant write into our database?"""
+        entries = await self.ha.command("config_entries/get", domain="influxdb")
+        self.twin = ""
+        for entry in entries:
+            # The title is "database (host)", nothing else tells where it writes to
+            database, _, host = entry["title"].rpartition(" (")
+            if (
+                entry["state"] == "loaded"
+                and database == self.settings.connection.database
+            ):
+                self.twin = host.rstrip(")")
 
     async def _find_silent(self) -> None:
         limits = {
@@ -941,6 +958,17 @@ class Service:
                 True,
                 entity_id,
             )
+        if self.twin:
+            add(
+                "twin",
+                "Home Assistant schreibt auch selbst in"
+                f" „{self.settings.connection.database}“",
+                f"Die InfluxDB-Integration ist noch aktiv (Server {self.twin}). Zum"
+                " Umstieg ist das in Ordnung, Werte stehen nicht doppelt da. Was die App"
+                " weglässt, rundet oder zurückhält, schreibt Home Assistant aber"
+                " trotzdem. Danach die Integration dort ausschalten.",
+                False,
+            )
         if self.held.items:
             count = len(self.held.items)
             add(
@@ -1044,6 +1072,7 @@ class Service:
                 "dropped": self.buffer.dropped,
             },
             "recording": len(self.loggers),
+            "twin": bool(self.twin),
             "written": self._written(),
             "messages": self.messages(),
             "held": len(self.held.items),

@@ -4,7 +4,7 @@ import { chart } from "./chart.js";
 import { condenseText, openJob } from "./care.js";
 import { openEntity, submit, undo } from "./jobs.js";
 import { attributeText, loadEntities, neighbour, place, renderList, setAttribute, toggle } from "./list.js";
-import { groupedRows, ruleRows, STORE, summary } from "./rules.js";
+import { bypassed, groupedRows, ruleRows, STORE, summary } from "./rules.js";
 import { $, state } from "./state.js";
 import { amount, amountOf, block, button, choice, encoded, german, headline, iconButton, inOrder, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
 import { api, el, formatNumber, formatState, formatTime, formatValue, nsToMs, parseNumber, RANGES, range, shifted, toInput, word } from "./util.js";
@@ -322,6 +322,7 @@ function rulesPart(d) {
     groupedRows(rows),
     effective === "bool" ? el("p", { class: "warn" }, "Neue Werte kommen in das eigene Feld value_bool. Grafana-Abfragen auf value sehen sie nicht, und Mittelwerte gehen mit true/false nicht.")
       : effective === "text" ? el("p", { class: "warn" }, "Grafana-Abfragen auf value sehen neue Werte dann nicht mehr.") : null,
+    bypassed(d).length && state.status?.twin && d.on ? el("p", { class: "warn" }, `Home Assistant schreibt noch selbst in diese Datenbank. Steht diese Entität auch dort auf der Liste, ${bypassed(d).length === 1 ? "wirkt" : "wirken"} nicht: ${bypassed(d).join(", ")}.`) : null,
     el("p", { class: "hint wrap" }, "Geschrieben wird: ", el("code", {}, written || "nichts, zurzeit kein Wert")),
     Object.keys(d.rules).some((key) => key !== "attributes") ? el("div", { class: "foot" }, button("Alles auf Vorgabe", () => put(d, ({ rules }) => ({ rules: rules.attributes ? { attributes: rules.attributes } : {} })))) : null);
 }
@@ -404,6 +405,7 @@ function carePart(d) {
     row("Daten übernehmen", "Andere Messreihe, Datenbank, CSV, HA-Statistik", null, { icon: "database-import-outline", go: () => openJob("import", { entity: d.id }) }),
     row("Alte Werte verdichten", number ? "Mittelwerte oder gleiche Werte entfernen" : "Gleiche Werte entfernen", null, { icon: "arrow-collapse-vertical", go: () => openJob("condense", { entity: d.id, ...condenseStart(d) }) }),
     !number && (d.mappable || d.date) ? row("Zahlen zu Texten", "Für alle gespeicherten Werte", null, { icon: "tune", go: () => openJob("map", { entity: d.id }) }) : null,
+    d.unit || d.state_class ? null : row("Stufen ergänzen", "Alte Zustände ohne schräge Linien", null, { icon: "stairs", go: () => openJob("steps", { entity: d.id }) }),
     number ? row("Ausreißer suchen", "Unmögliche Werte finden", null, { icon: "chart-scatter-plot", go: () => openJob("outliers", { entity: d.id }) }) : null,
     row("Zeitraum ändern", "Löschen, setzen oder umrechnen", null, { icon: "pencil-outline", go: () => openJob("change", { entity: d.id, from: state.from, to: state.to, field: state.field }) }),
     row("Messreihe kopieren", "Zum gefahrlosen Ausprobieren", null, { icon: "content-copy", go: () => openJob("copy", { measurement: d.measurement }) }),
@@ -413,7 +415,7 @@ function carePart(d) {
     state.status?.slug && !d.copy ? el("p", { class: "hint wrap" }, `Direktlink für Dashboards: /app/${state.status.slug}/${d.id}`) : null);
 }
 
-const ACTIONS = { delete: "gelöscht", correct: "korrigiert", numbers: "mit neuer Zahl", map: "mit neuer Zahl", fill: "ergänzt", import: "übernommen", condense: "verdichtet", outliers: "Ausreißer entfernt", change: "geändert", drop: "gelöscht, ganze Messreihe" };
+const ACTIONS = { delete: "gelöscht", correct: "korrigiert", numbers: "mit neuer Zahl", map: "mit neuer Zahl", fill: "ergänzt", steps: "ergänzt", import: "übernommen", condense: "verdichtet", outliers: "Ausreißer entfernt", change: "geändert", drop: "gelöscht, ganze Messreihe" };
 
 export function journalRow(entry, { name } = {}) {
   const from = formatTime(nsToMs(entry.start)), to = formatTime(nsToMs(entry.end));

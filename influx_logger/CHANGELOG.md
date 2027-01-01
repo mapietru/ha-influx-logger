@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0
+
+**Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
+sie sind. Kein Auftrag startet von selbst.
+
+Neu
+
+- Stufen ergänzen: Alte Zustände wie Ventile, Schalter oder Betriebsarten bekommen vor jeder
+  Änderung den alten Wert noch einmal, damit Grafana keine Schrägen zeichnet. Auf Wunsch auch
+  wiederholte Werte. Messwerte und Zähler sind ausgenommen, Ausfälle von Home Assistant bleiben leer
+- Hinweis unter „Status“ und bei der Entität, wenn Home Assistant selbst noch in dieselbe Datenbank
+  schreibt, und welche Regeln deshalb nicht wirken
+- Anleitung zum Umstieg von der InfluxDB-Integration
+
 ## 0.6.1
 
 **Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie

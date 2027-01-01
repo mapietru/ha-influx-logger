@@ -57,7 +57,7 @@ const filling = (f) => f.mode === "fields";
 const switchRow = (f, key, title, sub) => row(title, sub, toggleSwitch(Boolean(f[key]), title, () => change({ [key]: !f[key] })));
 
 const legendChart = (p, extra = {}) => p.charts?.length && chart({
-  series: p.charts.map((c) => ({ ...c, step: true })), from: p.from, to: p.to, name: "Vorschau", ...extra,
+  series: p.charts.map((c) => ({ step: true, ...c })), from: p.from, to: p.to, name: "Vorschau", ...extra,
 });
 const noChart = () => el("p", { class: "none" }, "Für diese Auswahl gibt es keine Kurve.");
 
@@ -80,7 +80,7 @@ function look(from, to) {
   }), 200);
 }
 
-function viewer(p) {
+function viewer(p, extra = {}) {
   const { view, moving } = state.job;
   const [from, to] = moving ? [view.from, view.to] : [p.from, p.to];
   const span = to - from, middle = (from + to) / 2;
@@ -89,7 +89,7 @@ function viewer(p) {
   const start = el("input", { id: "view-from", type: "datetime-local", "aria-label": "Ausschnitt ab", value: toInput(new Date(from)) });
   start.addEventListener("change", run(() => { const time = new Date(start.value).getTime(); if (!Number.isNaN(time)) look(time, time + span); }));
   const curve = legendChart({ from, to, charts: p.charts.map((c) => ({ ...c, points: inside(c.points), ...(c.band && { band: inside(c.band) }) })) }, {
-    brush: { start: () => {}, zoom: look, change: (mark) => (mark && mark[1] - mark[0] > span / 50 ? look(...mark) : renderPage()) },
+    brush: { start: () => {}, zoom: look, change: (mark) => (mark && mark[1] - mark[0] > span / 50 ? look(...mark) : renderPage()) }, ...extra,
   });
   return [
     el("div", { class: "controls view" },
@@ -240,6 +240,36 @@ export const JOBS = {
       el("p", { class: "hint" }, "Texte ohne Zahl bleiben, wie sie sind. Die Zahlen gelten ab dann auch für neue Werte."),
     ]),
     effect: (f, p) => (p.count ? { ok: true, text: [el("b", {}, `${amount(p.count)} ${p.count === 1 ? "bekommt" : "bekommen"} eine neue Zahl. `), "Der Text bleibt, eine Sicherung bleibt 30 Tage."] } : { text: "Trage Zahlen ein. Zurzeit gibt es nichts zu ändern." }),
+  },
+  steps: {
+    icon: "stairs", title: "Stufen ergänzen", text: "Alte Zustände ohne schräge Linien zeichnen", go: "Ergänzen",
+    start: () => ({ entity: "", seconds: 0 }),
+    form: (f) => [
+      pickEntity(f, "Entität", [["", "Alle mit festen Zuständen"], ...entityOptions((e) => !e.unit)]),
+      row("Gleichen Wert wiederholen", "Nur nötig, wenn Grafana auch bei Ruhe einen Punkt braucht", picker([[0, "nie"], ...[300, 600, 1800, 3600].map((n) => [n, `alle ${duration(n)}`])].map(([n, text]) => [String(n), text]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" }),
+      el("p", { class: "hint" }, "Direkt vor jeder Änderung kommt der alte Zustand noch einmal dazu, wie beim Aufzeichnen mit „Stufe statt Schräge“. Messwerte und Zähler sind ausgenommen."),
+    ],
+    body: (f) => ({ entity: f.entity, seconds: f.seconds }),
+    preview(f, p) {
+      const texts = new Map(p.texts), about = p.estimated ? "etwa " : "";
+      return [
+        p.charts.length ? [
+          el("h3", {}, `Beispiel: ${nameOf(p.example)}`),
+          viewer({ ...p, charts: p.charts.map((c) => ({ ...c, step: false })) }, texts.size ? { tip: (x) => texts.get(x) ?? formatNumber(x) } : {}),
+          texts.size ? el("p", { class: "hint" }, [...texts].sort(([a], [b]) => a - b).slice(0, 12).map(([x, text]) => `${formatNumber(x)} = ${text}`).join(", ")) : null,
+        ] : el("p", { class: "none" }, p.entities ? "Hier fehlt nichts." : "Keine aufgezeichnete Entität hat feste Zustände."),
+        p.numberless ? note(`${amount(p.numberless)} ${p.numberless === 1 ? "hat" : "haben"} noch keine Zahl. Ohne Zahl zeichnet Grafana keine Kurve.`, button("Zahlen zu Texten", () => openJob("map", { entity: f.entity }), "main")) : null,
+        row("Stufen", "Einmal der alte Zustand vor jeder Änderung", value(`${about}${formatNumber(p.steps)}`)),
+        f.seconds ? row("Wiederholte Werte", "", value(`${about}${formatNumber(p.repeated)}`)) : null,
+        row("Ausfälle von Home Assistant", p.outages === null ? "Nicht zu erkennen, weil keine Entität regelmäßig schreibt. Der alte Zustand gilt dann bis zur nächsten Änderung." : "Über 30 min ohne einen einzigen Wert. Dort wird nichts ergänzt.", value(p.outages === null ? "unbekannt" : formatNumber(p.outages))),
+        p.affected.length > 1 ? [el("h3", {}, "Am meisten"), p.affected.slice(0, 8).map((x) => row(nameOf(x.id), "", value(formatNumber(x.count))))] : null,
+      ];
+    },
+    effect(f, p) {
+      if (!p.count) return { text: "Es gibt nichts zu ergänzen." };
+      const n = p.affected.length;
+      return { ok: true, text: [el("b", {}, `${p.estimated ? "Etwa " : ""}${amount(p.count)} ${p.count === 1 ? "kommt" : "kommen"}${n > 1 ? ` in ${n} Messreihen` : ""} dazu. `), "Vorhandene Werte bleiben, wie sie sind. Eine Sicherung bleibt 30 Tage."] };
+    },
   },
   outliers: {
     icon: "chart-scatter-plot", title: "Ausreißer suchen", text: "Unmögliche Werte finden und entfernen", go: "Entfernen",

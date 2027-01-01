@@ -41,6 +41,12 @@ const textOf = (rule, value) => {
 export const effective = (rule, own, defaults) => own?.[rule.key] ?? defaults?.[rule.key] ?? rule.none;
 const get = (own, defaults) => (key) => effective(RULES.find((r) => r.key === key), own, defaults);
 
+// Rules that leave something out or change it, useless if somebody else writes the same
+export const bypassed = (d) => ["min_delta", "block_s", "decimals", "min_value", "max_value", "zero", "max_jump"]
+  .map((key) => RULES.find((rule) => rule.key === key))
+  .filter((rule) => (!rule.when || rule.when(d, get(d.rules, d.defaults))) && ![undefined, null, rule.none].includes(effective(rule, d.rules, d.defaults)))
+  .map((rule) => rule.name);
+
 // d: the entity, null on the page of the defaults. save gets {key: value}, null removes it.
 export function ruleRows(d, own, defaults, save) {
   return RULES.filter((rule) => !rule.when || rule.when(d, get(own, defaults))).map((rule) => [rule.group, ruleRow(rule, own[rule.key], d ? effective(rule, null, defaults) : undefined, d !== null, save)]);

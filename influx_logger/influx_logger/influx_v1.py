@@ -624,6 +624,23 @@ class InfluxV1:
         best = max(rows, key=lambda row: (row[1] or 0, row[0]), default=None)
         return best[0] if best and best[1] else None
 
+    async def occupied(
+        self, measurements: list[str], start: int, end: int, seconds: int
+    ) -> dict[str, list[int]]:
+        """Time slots with a number, for many measurements at once."""
+        result: dict[str, list[int]] = {}
+        for i in range(0, len(measurements), 50):
+            source = ",".join(ident(name) for name in measurements[i : i + 50])
+            answer = await self.query(
+                f"SELECT count({ident('value')}) FROM {source}"
+                f" WHERE {self._range(start, end)}"
+                f" GROUP BY time({int(seconds)}s) fill(none)",
+                patient=True,
+            )
+            for series in answer[0].get("series", []):
+                result[series["name"]] = [row[0] for row in series["values"] if row[1]]
+        return result
+
     async def means(
         self, measurement: str, name: str, start: int, end: int, seconds: int
     ) -> dict[int, float]:
@@ -642,8 +659,8 @@ class InfluxV1:
             row[0]: (float(row[1]), float(row[2])) for row in rows if row[1] is not None
         }
 
-    async def texts(self, measurement: str, name: str, limit: int) -> list[str]:
-        """Different texts of a field."""
+    async def texts(self, measurement: str, name: str, limit: int) -> list[Any]:
+        """Different texts or numbers of a field."""
         answer = await self.query(
             f"SELECT distinct({ident(name)}) FROM {ident(measurement)} LIMIT {limit}",
             patient=True,

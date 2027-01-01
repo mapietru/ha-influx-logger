@@ -32,6 +32,24 @@ Eingriff oder Auftrag, den du bestätigst, und das lässt sich 30 Tage lang zur�
 Zum Ausprobieren am besten eine eigene Test-Datenbank nehmen und die bisherige
 InfluxDB-Integration weiterlaufen lassen.
 
+### Umstieg von der InfluxDB-Integration
+
+Die App kann die Datenbank weiterführen, in die Home Assistant bisher geschrieben hat. Voraussetzung
+ist dort `measurement_attr: entity_id` und das Tag `friendly_name`, sonst entstehen zwei getrennte
+Reihen.
+
+1. Backup der Datenbank anlegen.
+2. In der App unter **Vorgaben** diese Datenbank eintragen und die Entitäten einschalten.
+3. Beide ein paar Tage parallel laufen lassen. Werte stehen nicht doppelt da, beide schreiben
+   denselben Punkt. **Status** weist darauf hin, solange Home Assistant mitschreibt.
+4. Die Integration in Home Assistant ausschalten und dort auch den Abschnitt `influxdb:` aus der
+   Konfiguration nehmen.
+5. Für die Zeit davor bei Bedarf **Zahlen zu Texten** und **Stufen ergänzen** starten.
+
+Solange Home Assistant mitschreibt, bleiben Stufen, Wiederholungen und Zahlen zu Texten erhalten.
+Alles, was etwas weglässt oder ändert, wirkt dagegen nicht: kleinste Änderung, höchstens ein Wert,
+runden, Grenzen und zurückgehaltene Werte. Home Assistant schreibt diese Werte trotzdem.
+
 ## Einschalten
 
 - **Schalter in der App.** Er setzt an der Entität in Home Assistant das Label „Influx“ und
@@ -168,6 +186,7 @@ her.
 | Daten übernehmen | Werte aus einer anderen Messreihe, Datenbank (InfluxDB 1.x), CSV-Datei, dem Verlauf oder der Statistik von Home Assistant |
 | Alte Werte verdichten | Mittelwerte bilden oder gleiche Werte entfernen, einmal oder künftig jede Nacht |
 | Zahlen zu Texten | Allen gespeicherten Texten einer Reihe eine Zahl geben, auch einem Datum |
+| Stufen ergänzen | Alte Zustände ohne schräge Linien: der alte Zustand kommt vor jeder Änderung noch einmal dazu |
 | Ausreißer suchen | Unmögliche Werte finden und entfernen: zu klein, zu groß, kurze Sprünge, gefallene Zähler |
 | Zeitraum ändern | Alle Werte einer Zeit löschen, auf einen Wert setzen oder umrechnen |
 | Messreihe kopieren | Zum gefahrlosen Ausprobieren, das Original bleibt |
@@ -247,6 +266,27 @@ Der höchste Wert je Tag, auch über verdichtete Zeiten hinweg, zum Beispiel in 
 ```sql
 SELECT max("value"), max("logger_max") FROM "sensor.beispiel" WHERE $timeFilter GROUP BY time(1d)
 ```
+
+### Stufen ergänzen
+
+Die InfluxDB-Integration von Home Assistant schreibt nur Änderungen. Grafana verbindet die Punkte,
+und aus Ventil zu, Ventil auf wird eine Schräge über Stunden. Der Auftrag ergänzt den alten Zustand
+1 ms vor jeder Änderung, so wie es die App beim Aufzeichnen macht.
+
+- Das geht nur mit **festen Zuständen**: Texte, Schalter und Zahlen ohne Einheit mit höchstens 20
+  verschiedenen ganzen Werten. Messwerte und Zähler lehnt die App ab, zwischen zwei Messwerten wird
+  nichts erfunden.
+- Ohne gewählte Entität gilt er für alle aufgezeichneten mit festen Zuständen.
+- **Gleichen Wert wiederholen** schreibt den Zustand zusätzlich alle 5 bis 60 Minuten. Nötig ist
+  das nur, wenn Grafana in jedem Zeitraum einen Punkt finden soll. Alle 10 Minuten sind rund 52.000
+  Werte pro Jahr und Entität.
+- **Ausfälle bleiben leer:** Stand über 30 Minuten lang kein einziger Wert in der Datenbank, war
+  Home Assistant aus. Dort wird nichts ergänzt. War nur das eine Gerät nicht erreichbar, steht das
+  in alten Daten nirgends, dann gilt der letzte Zustand bis zur nächsten Änderung.
+- Ergänzte Werte tragen `logger_repeated`. Vorhandene bleiben, wie sie sind, und ein zweiter Lauf
+  ergänzt nichts doppelt.
+- Texte ohne Zahl zeichnet Grafana nicht. Die Vorschau weist darauf hin, dann hilft **Zahlen zu
+  Texten**, vorher oder nachher.
 
 ### Messreihe kopieren
 

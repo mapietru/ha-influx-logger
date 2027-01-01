@@ -702,9 +702,10 @@ async def test_zoom_and_keys(page, data):
     await page.fill("#search", "")
     await page.keyboard.press("Escape")
     title = await page.locator("#main h1").inner_text()
-    await page.keyboard.press("ArrowDown")
-    await expect(page.locator("#main h1")).not_to_have_text(title)
+    # "Pumpe Betrieb" is always above it, below may be nothing
     await page.keyboard.press("ArrowUp")
+    await expect(page.locator("#main h1")).not_to_have_text(title)
+    await page.keyboard.press("ArrowDown")
     await expect(page.locator("#main h1")).to_have_text(title)
     await page.keyboard.press("/")
     await expect(page.locator("#search")).to_be_focused()
@@ -1105,3 +1106,72 @@ async def test_direct_link(browser, app, data):
     await expect(page).to_have_title(re.compile("navigate"))
     assert json.loads(await page.title())["path"] == f"/history?entity_id={data}"
     await page.close()
+
+
+async def test_steps(page, app, ha, influx):
+    """From the page of an entity, with a preview of the old slopes."""
+    entity_id = f"sensor.ui_steps_{page.device}"
+    name = f"Warmwasser {page.device}"
+    await ha.state(entity_id, "Eco", friendly_name=name, options=["Eco", "Boost"])
+    start = NOW - 2 * DAY * SECOND
+    await write(influx, [
+        f'{tags(entity_id)} state="{"Boost" if i % 2 else "Eco"}" {start + i * HOUR}'
+        for i in range(40)
+    ])  # fmt: skip
+    await app.enable(entity_id)
+    await asyncio.sleep(1.5)
+    before = await rows(influx, entity_id)
+    await page.reload()
+    await entity(page, name)
+    await page.click("#main .row:has-text('Stufen ergänzen')")
+    await expect(page.locator("#main h1")).to_have_text("Stufen ergänzen")
+    await expect(page.locator("#job-entity")).to_have_attribute("data-value", entity_id)
+    await expect(page.locator("#main .plot path")).to_have_count(2)
+    await expect(page.locator("#main")).to_contain_text("0 = Eco, 1 = Boost")
+    await expect(page.locator("#main")).to_contain_text("noch keine Zahl")
+    if folder := os.environ.get("SHOTS"):
+        await page.screenshot(path=f"{folder}/steps_{page.device}.png", full_page=True)
+    await expect(page.locator("#jobbar")).to_contain_text(re.compile("(39|40) Werte"))
+    await fits(page)
+    await page.click("#view-back")
+    await expect(page.locator("#main")).to_contain_text("Im Ausschnitt")
+    await pick(page, "#job-seconds", "1800")
+    await expect(page.locator("#main")).to_contain_text("Wiederholte Werte")
+    await expect(page.locator("#jobbar")).to_contain_text(re.compile("9[6-9] Werte"))
+    await pick(page, "#job-seconds", "0")
+    await confirm(page, "Werte kommen dazu")
+    assert len(await rows(influx, entity_id)) in (len(before) + 39, len(before) + 40)
+    await undo(page)
+    assert await rows(influx, entity_id) == before
+    # All at once
+    await pick(page, "#job-entity", "")
+    await expect(page.locator("#jobbar")).to_contain_text("dazu")
+    await fits(page)
+
+
+async def test_home_assistant_writes_too(page, app, data):
+    """The page of the state tells it, and an entity which rules have no effect."""
+    await app.rules(data, min_delta=2, decimals=1)
+
+    async def status(route):
+        answer = await route.fetch()
+        body = await answer.json()
+        twin = {"kind": "twin", "text": "Home Assistant schreibt auch selbst in „x“",
+                "detail": "Die InfluxDB-Integration ist noch aktiv.", "problem": False,
+                "target": ""}  # fmt: skip
+        body |= {"twin": True, "messages": [*body["messages"], twin]}
+        await route.fulfill(response=answer, json=body)
+
+    await page.route("**/api/status", status)
+    await page.reload()
+    await area(page, "status")
+    await expect(page.locator("#main")).to_contain_text("schreibt auch selbst")
+    await fits(page)
+    await entity(page, "Pumpe Leistung")
+    warning = page.locator(".warn:has-text('schreibt noch selbst')")
+    await expect(warning).to_contain_text("wirken nicht: Kleinste Änderung, Runden.")
+    await app.rules(data)
+    await page.unroute("**/api/status")
+    await page.reload()
+    await entity(page, "Pumpe Leistung")
+    await expect(warning).to_have_count(0)

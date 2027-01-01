@@ -7,9 +7,10 @@ copy of everything that is changed, and undo from the log.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from itertools import chain, islice
 import logging
 from pathlib import Path
 import shutil
@@ -61,6 +62,7 @@ from .sources import (
     statistics_rows,
     utc_iso,
 )
+from .steps import MOST_STATES, REPEATS, Gap, Stepper, find_outages
 
 if TYPE_CHECKING:
     from .service import Service
@@ -107,6 +109,11 @@ COMPARE_SLOTS = 500
 MOST_SLOTS = 2_000_000
 PROBES = 12
 COMPARE_CARRY_NS = 24 * HOUR_NS
+# Points that are read to count missing steps, for one entity and for each of all
+STEP_SAMPLE = 200_000
+STEP_SAMPLE_EACH = 20_000
+# Previews search for outages again after this time
+OUTAGES_SECONDS = 60
 
 
 def best_fit(pairs: list[tuple[float, float]]) -> dict[str, float] | None:
@@ -177,6 +184,21 @@ class _Condensing:
         """Text for the log."""
         length = _length(self.seconds)
         return f"gleiche Werte, Abstand {length}" if self.equal else f"auf {length}"
+
+
+@dataclass(frozen=True, slots=True)
+class _Stepping:
+    """Where to add steps."""
+
+    entities: list[str]
+    # Distance of repeated values, 0 for none
+    seconds: int
+    end: int
+
+    @property
+    def note(self) -> str:
+        """Text for the log."""
+        return f"Wiederholung alle {_length(self.seconds)}" if self.seconds else ""
 
 
 class Cancelled(Exception):
@@ -253,6 +275,8 @@ class Care:
         self.queue = Queue(data / "jobs.json", self._work, service.spawn)
         self.copies = Copies(service, self)
         self._rules_day = ""
+        # Database, range, when it was searched, result
+        self._outages: tuple[list[str], int, int, float, list[Gap] | None] | None = None
 
     @property
     def _influx(self) -> InfluxV1:
@@ -303,6 +327,7 @@ class Care:
             "change": self._preview_change,
             "drop": self._preview_drop,
             "map": self._preview_map,
+            "steps": self._preview_steps,
             "copy": self.copies.preview,
         }
         return await previews[data["kind"]](data)
@@ -316,6 +341,7 @@ class Care:
             "change": "Werte ändern",
             "drop": "Messreihen löschen",
             "map": "Zahlen zu Texten",
+            "steps": "Stufen ergänzen",
             "copy": "Messreihe kopieren",
             "undo": "Rückgängig machen",
             "rules": RULES_TITLE,
@@ -339,6 +365,8 @@ class Care:
             return self._service.name(entity_id)
         if data["kind"] == "copy":
             return str(data.get("measurement") or "")
+        if data["kind"] == "steps":
+            return "Alle festen Zustände"
         return "Alle aufgezeichneten" if data["kind"] == "condense" else ""
 
     def cancel(self, job_id: str | None = None) -> None:
@@ -353,6 +381,7 @@ class Care:
             "change": self._run_change,
             "drop": self._run_drop,
             "map": self._run_map,
+            "steps": self._run_steps,
             "copy": self.copies.run,
             "undo": self._run_undo,
             "rules": self._run_rules,
@@ -445,7 +474,7 @@ class Care:
         journal.remove(entry.id)
         if entry.action == "drop":
             self.copies.restored(entry.measurement)
-        return entry.count if entry.tag else count
+        return entry.count if entry.tag or entry.action == "steps" else count
 
     async def _run_undo(self, job: Job, data: dict[str, Any]) -> str:
         journal = self._service.journal
@@ -1117,7 +1146,7 @@ class Care:
         if example := str(data.get("example") or ""):
             # Only another part of the chart, the numbers are known
             self._service.require_known(example)
-            return await self._example(example, plan, data)
+            return await self._condensed_example(example, plan, data)
         before = after = 0
         affected = []
         estimated = False
@@ -1150,7 +1179,7 @@ class Care:
             found = result["affected"][0]["id"]
             # The chosen part stays while the slots are tried out
             view = data if data.get("of") == found else {}
-            result |= await self._example(found, plan, view)
+            result |= await self._condensed_example(found, plan, view)
         return result
 
     async def _count_slots(
@@ -1200,20 +1229,44 @@ class Care:
             return read, kept, True
         return old, min(old, max(1, round(old * kept / read))) if read else old, False
 
-    async def _example(
+    async def _condensed_example(
         self, entity_id: str, plan: _Condensing, data: dict[str, Any]
     ) -> dict[str, Any]:
-        """A part of what would be condensed, before and after.
-
-        Without a wish it is the part of the last days in which most happens.
-        """
         name = self._service.settings.measurement(entity_id)
         field = FIELD_VALUE
         if plan.equal and FIELD_VALUE not in await self._influx.fields(name):
             field = FIELD_BOOL
-        slot = plan.seconds * SECOND
-        first = await self._influx.neighbour(name, 0, before=False) or plan.end
-        last = await self._influx.neighbour(name, plan.end, before=True) or plan.end
+
+        def reduce(points: list[Point]) -> list[Point]:
+            reducer = self._reducer(entity_id, plan)
+            reducer.add(points)
+            return reducer.take()
+
+        def draw(point: Point) -> Any:
+            return point.fields.get(FIELD_VALUE, point.fields.get(FIELD_BOOL))
+
+        return await self._example(
+            entity_id, plan.seconds, plan.end, [field], reduce, draw, data
+        )
+
+    async def _example(
+        self,
+        entity_id: str,
+        seconds: int,
+        before: int,
+        names: list[str],
+        reduce: Callable[[list[Point]], list[Point]],
+        draw: Callable[[Point], Any],
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """A part of what would be changed, before and after.
+
+        Without a wish it is the part of the last days in which most happens.
+        """
+        name = self._service.settings.measurement(entity_id)
+        slot = seconds * SECOND
+        first = await self._influx.neighbour(name, 0, before=False) or before
+        last = await self._influx.neighbour(name, before, before=True) or before
         if data.get("from") is not None and data.get("to") is not None:
             start, end = (_integer(data, key) * 1_000_000 for key in ("from", "to"))
             length = min(max(end - start, MIN_VIEW), last - first + 2 * MIN_VIEW)
@@ -1221,31 +1274,25 @@ class Care:
             start = max(min(start, last - length // 2), first - length // 2)
         else:
             length = (
-                next((x for x in VIEWS if x >= VIEW_SLOTS * plan.seconds), VIEWS[-1])
-                * SECOND
+                next((x for x in VIEWS if x >= VIEW_SLOTS * seconds), VIEWS[-1]) * SECOND
             )
             start = last - length
             since = max(first, last - max(7 * DAY_NS, 8 * length))
             busy = await self._influx.liveliest(
-                name, field, since, plan.end - 1, length // SECOND
+                name, names[0], since, before - 1, length // SECOND
             )
             if busy is not None:
                 start = busy
         start = start // slot * slot
-        end = min(start + length, plan.end)
-        number = await self._influx.count(name, [field], start, end - 1)
+        end = min(start + length, before)
+        number = await self._influx.count(name, names, start, end - 1)
         if number > VIEW_POINTS:
             end = max(start + slot, start + (end - start) * VIEW_POINTS // number)
         points = await self._influx.points(name, start, end - 1, 2 * VIEW_POINTS)
-        reducer = self._reducer(entity_id, plan)
-        reducer.add(points)
-        reduced = reducer.take()
+        reduced = reduce(points)
         charts = []
         for title, found in (("vorher", points), ("danach", reduced)):
-            rows = [
-                (p.ts, {FIELD_VALUE: p.fields.get(FIELD_VALUE, p.fields.get(FIELD_BOOL))})
-                for p in found
-            ]
+            rows = [(p.ts, {FIELD_VALUE: draw(p)}) for p in found]
             shown = await MemorySource(rows).chart(start, end) if rows else []
             charts.append({"name": title, "points": shown})
         result = self.charts(charts)
@@ -1274,10 +1321,7 @@ class Care:
                 done += [entry] if entry else []
                 job.done += 1
         except (Exception, Cancelled):
-            # All or nothing, also with several entities
-            for entry in reversed(done):
-                self._service.journal.mark_interrupted(entry)
-                await self.restore(entry)
+            await self._take_back(done)
             raise
         job.entry = done[0].id if done else ""
         # A copy gets no new values
@@ -1297,6 +1341,12 @@ class Care:
                 " Die Regel gilt ab jetzt." if rule else ""
             )
         return _shrunk(before, after)
+
+    async def _take_back(self, done: list[Entry]) -> None:
+        """All or nothing, also with several entities."""
+        for entry in reversed(done):
+            self._service.journal.mark_interrupted(entry)
+            await self.restore(entry)
 
     async def _condense(
         self, entity_id: str, start: int, plan: _Condensing, group: str
@@ -1763,6 +1813,280 @@ class Care:
             return replace(point, fields={FIELD_VALUE: float(number)})
 
         return await self._rewrite(job, name, "map", change, 0, time.time_ns())
+
+    # --- steps ------------------------------------------------------------------
+
+    async def _no_state(self, entity_id: str, types: dict[str, str]) -> str:
+        """Why an entity has no fixed states, empty if it has some."""
+        attributes = self._attributes(entity_id)
+        measured = (
+            "Das geht nur mit festen Zuständen wie Schaltern, Ventilen oder"
+            " Betriebsarten. Messwerte und Zähler bleiben, wie sie sind."
+        )
+        if (
+            attributes.get("unit_of_measurement")
+            or attributes.get("state_class")
+            or self._is_total(entity_id)
+        ):
+            return measured
+        named = types.get(FIELD_STATE) == "string" or FIELD_BOOL in types
+        if named and not self.is_number(entity_id):
+            return ""
+        if FIELD_VALUE not in types:
+            return "" if named else "Diese Messreihe hat noch keine Werte."
+        # Also if the entity is away: the stored numbers tell what it is
+        name = self._service.settings.measurement(entity_id)
+        found = await self._influx.texts(name, FIELD_VALUE, MOST_STATES + 1)
+        if len(found) > MOST_STATES or any(
+            plain_number(x) is None or x != int(x) for x in found
+        ):
+            return measured
+        return ""
+
+    async def _plan_steps(self, data: dict[str, Any]) -> _Stepping:
+        seconds = _integer(data, "seconds")
+        if seconds not in REPEATS:
+            raise InvalidSettings("Unbekannte Auswahl.")
+        types = await self._influx.all_fields()
+        settings = self._service.settings
+        if entity_id := str(data.get("entity") or ""):
+            self._service.require_known(entity_id)
+            own = types.get(settings.measurement(entity_id), {})
+            if reason := await self._no_state(entity_id, own):
+                raise NotPossible(reason)
+            entities = [entity_id]
+        else:
+            entities = [
+                x
+                for x in sorted(self._service.loggers)
+                if not await self._no_state(x, types.get(settings.measurement(x), {}))
+            ]
+        return _Stepping(entities, seconds, time.time_ns())
+
+    async def _find_outages(
+        self, names: list[str], fresh: bool = False
+    ) -> list[Gap] | None:
+        """Times in which Home Assistant recorded nothing, remembered for a while."""
+        extents = [await self._influx.extent(name, list(MAIN)) for name in names]
+        found = [x for x in extents if x]
+        if not found:
+            return None
+        start, end = min(x[0] for x in found), max(x[1] for x in found)
+        connection = self._influx.connection
+        key = [connection.url, connection.database]
+        if (known := self._outages) and not fresh:
+            database, since, until, at, outages = known
+            if (
+                database == key
+                and since <= start
+                and end <= until
+                and time.monotonic() - at < OUTAGES_SECONDS
+            ):
+                return outages
+        everyone = sorted({x.measurement for x in self._service.loggers.values()})
+        outages = await find_outages(self._influx, everyone, start, end)
+        self._outages = (key, start, end, time.monotonic(), outages)
+        return outages
+
+    async def _count_steps(
+        self, name: str, plan: _Stepping, outages: list[Gap], most: int
+    ) -> tuple[Stepper, float]:
+        """Count what is missing. The factor is above 1 if only samples were read."""
+        influx = self._influx
+        counts = await influx.counts(name, 0, plan.end)
+        total = max((counts.get(x, 0) for x in MAIN), default=0)
+        stepper = Stepper(plan.seconds, outages)
+        if total <= most:
+            async for points in influx.iter_points(name, 0, plan.end):
+                for _ in stepper.add(points):
+                    pass
+            return stepper, 1.0
+        first = await influx.neighbour(name, 0, before=False) or 0
+        last = await influx.neighbour(name, plan.end, before=True) or first
+        read = 0
+        for share in SAMPLES_AT:
+            part = Stepper(plan.seconds, outages)
+            begin = first + int((last - first) * share)
+            async for points in influx.iter_points(name, begin, last):
+                for _ in part.add(points):
+                    pass
+                if part.before >= most // len(SAMPLES_AT):
+                    break
+            read += part.before
+            part.steps += stepper.steps
+            part.repeated += stepper.repeated
+            part.unknown += stepper.unknown
+            part.recent = part.recent or stepper.recent
+            stepper = part
+        return stepper, max(1.0, total / read) if read else 1.0
+
+    async def _preview_steps(self, data: dict[str, Any]) -> dict[str, Any]:
+        if example := str(data.get("example") or ""):
+            # Only another part of the chart, the numbers are known
+            self._service.require_known(example)
+            return await self._stepped_example(example, _integer(data, "seconds"), data)
+        plan = await self._plan_steps(data)
+        settings = self._service.settings
+        names = [settings.measurement(x) for x in plan.entities]
+        outages = await self._find_outages(names)
+        single = len(plan.entities) == 1
+        steps = repeated = unknown = 0
+        estimated = False
+        affected = []
+        recent: dict[str, list[int]] = {}
+        for entity_id, name in zip(plan.entities, names, strict=True):
+            found, factor = await self._count_steps(
+                name, plan, outages or [], STEP_SAMPLE if single else STEP_SAMPLE_EACH
+            )
+            estimated |= factor > 1
+            steps += round(found.steps * factor)
+            repeated += round(found.repeated * factor)
+            unknown += round(found.unknown * factor)
+            if count := round((found.steps + found.repeated) * factor):
+                affected.append({"id": entity_id, "count": count})
+            recent[entity_id] = found.recent
+        result = {
+            "steps": steps,
+            "repeated": repeated,
+            "count": steps + repeated,
+            "unknown": unknown,
+            "outages": None if outages is None else len(outages),
+            "estimated": estimated,
+            "entities": len(plan.entities),
+            "affected": sorted(affected, key=lambda x: -x["count"]),
+            "numberless": await self._numberless(plan.entities[0]) if single else 0,
+            "charts": [],
+        }
+        if affected:
+            shown = result["affected"][0]["id"]
+            view = data if data.get("of") == shown else {}
+            if view.get("from") is None:
+                # The last changes, with some room beside them
+                name = settings.measurement(shown)
+                last = await self._influx.neighbour(name, plan.end, before=True)
+                times = recent[shown] or [last or plan.end]
+                length = max(1.2 * (times[-1] - times[0]) / SECOND, VIEWS[1])
+                length = next((x for x in VIEWS if x >= length), VIEWS[-1]) * 1000
+                end = min(times[-1] // 1_000_000 + length // 10, plan.end // 1_000_000)
+                view = {"from": end - length, "to": end}
+            result |= await self._stepped_example(shown, plan.seconds, view)
+        return result
+
+    async def _numberless(self, entity_id: str) -> int:
+        """Stored texts without a number, no chart can draw a line with them."""
+        rules = self._service.settings.rules(entity_id)
+        if rules.store == STORE_BOOL or not self._service.mapped(entity_id):
+            return 0
+        counts = await self._influx.counts(self._service.settings.measurement(entity_id))
+        return max(0, counts.get(FIELD_STATE, 0) - counts.get(FIELD_VALUE, 0))
+
+    async def _stepped_example(
+        self, entity_id: str, seconds: int, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        name = self._service.settings.measurement(entity_id)
+        outages = await self._find_outages([name]) or []
+        types = await self._influx.fields(name)
+        numbers: dict[str, float] = {}
+
+        def learn(points: list[Point]) -> None:
+            """Every text needs a number to be drawn, unknown ones get the next free."""
+            texts = {}
+            for point in points:
+                if isinstance(text := point.fields.get(FIELD_STATE), str):
+                    known = plain_number(point.fields.get(FIELD_VALUE))
+                    texts[text] = texts.get(text) if known is None else known
+            mapped = self._service.mapped(entity_id)
+            for text, known in texts.items():
+                number = known if known is not None else mapped.get(text)
+                number = pair_number(text) if number is None else number
+                if number is not None:
+                    numbers[text] = float(number)
+            for text in sorted(texts.keys() - numbers.keys()):
+                numbers[text] = max(numbers.values(), default=-1.0) + 1
+
+        def add(points: list[Point]) -> list[Point]:
+            learn(points)
+            found = [*Stepper(seconds, outages).add(points), *points]
+            return sorted(found, key=lambda point: point.ts)
+
+        def draw(point: Point) -> float | None:
+            if isinstance(text := point.fields.get(FIELD_STATE), str):
+                return numbers.get(text)
+            value = point.fields.get(FIELD_VALUE, point.fields.get(FIELD_BOOL))
+            return None if value is None else float(value)
+
+        result = await self._example(
+            entity_id,
+            1,
+            time.time_ns(),
+            [x for x in MAIN if x in types] or [FIELD_VALUE],
+            add,
+            draw,
+            data,
+        )
+        return result | {"texts": [[x, text] for text, x in numbers.items()]}
+
+    async def _run_steps(self, job: Job, data: dict[str, Any]) -> str:
+        plan = await self._plan_steps(data)
+        names = [self._service.settings.measurement(x) for x in plan.entities]
+        outages = await self._find_outages(names, fresh=True) or []
+        group = f"steps-{time.time_ns()}"
+        job.total = len(names)
+        done: list[Entry] = []
+        try:
+            for name in names:
+                entry = await self._add_steps(name, plan, outages, group)
+                done += [entry] if entry else []
+                job.done += 1
+        except (Exception, Cancelled):
+            await self._take_back(done)
+            raise
+        if not done:
+            return "Es fehlen keine Stufen."
+        job.entry = done[0].id
+        return f"{_amount(sum(entry.count for entry in done))} ergänzt."
+
+    async def _add_steps(
+        self, name: str, plan: _Stepping, outages: list[Gap], group: str
+    ) -> Entry | None:
+        """Add what is missing in one measurement, existing points stay untouched."""
+        stepper = Stepper(plan.seconds, outages)
+        copy = self._service.journal.begin(name, "steps", group=group, note=plan.note)
+        entry = copy.entry
+        error: BaseException | None = None
+        joined = False
+        try:
+            async for points in self._influx.iter_points(name, 0, plan.end):
+                self.check()
+                new = stepper.add(points)
+                if (first := next(new, None)) is None:
+                    joined = False
+                    continue
+                self._space()
+                await asyncio.to_thread(copy.add, points)
+                # The first step is right before the first point of this portion
+                start = min(first.ts, points[0].ts)
+                entry.start = min(entry.start, start)
+                await asyncio.to_thread(copy.secure, start, points[-1].ts, joined=joined)
+                joined = True
+                await self._write_all(chain([first], new))
+        except BaseException as err:
+            error = err
+            raise
+        finally:
+            if entry.ranges:
+                entry.count = stepper.steps + stepper.repeated
+                await self._finish(copy, error)
+            else:
+                copy.abort()
+        return entry if entry.ranges else None
+
+    async def _write_all(self, points: Iterable[Point]) -> None:
+        """Repeated values of some years do not fit into the memory at once."""
+        rest = iter(points)
+        while batch := list(islice(rest, BATCH)):
+            self.check()
+            await self._write(batch)
 
     # --- compare --------------------------------------------------------------
 
