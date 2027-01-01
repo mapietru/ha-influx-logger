@@ -22,6 +22,7 @@ Behoben
 
 - Beim Verdichten zählte ein Wert, der genau mit dem Beginn eines Abschnitts endete, noch bei
   `logger_min` und `logger_max` dieses Abschnitts mit
+- Lud die Seite im Hintergrund nach, galt ein offenes Auswahlmenü für Vorleseprogramme als zu
 - Ein Klick auf „Abbrechen“ genau beim Aktualisieren der Anzeige konnte ins Leere gehen
 
 ## 0.5.0

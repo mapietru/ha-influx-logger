@@ -29,7 +29,7 @@ def pytest_collection_modifyitems(items):
     if HA_URL and INFLUX_URL:
         return
     for item in items:
-        if "live" in item.nodeid:
+        if "test_live" in item.nodeid or "test_ui" in item.nodeid:
             item.add_marker(pytest.mark.skip(reason="HA_URL or INFLUX_URL not set"))
 
 
@@ -262,6 +262,20 @@ class App:
             "username": INFLUX_USER,
             "password": INFLUX_PASSWORD,
         } | changes
+
+
+@pytest.fixture(autouse=True)
+def full_hour(request):
+    """NOW of the live tests is the full hour, also if the run began in an earlier one."""
+    if "app" not in request.fixturenames:
+        return
+    left = 3600 - time.time() % 3600
+    if left < 45:
+        time.sleep(left + 1)
+    hour = 3600 * 10**9
+    for name, module in list(sys.modules.items()):
+        if name.startswith("test_") and hasattr(module, "NOW"):
+            module.NOW = time.time_ns() // hour * hour
 
 
 @pytest_asyncio.fixture(scope="session")

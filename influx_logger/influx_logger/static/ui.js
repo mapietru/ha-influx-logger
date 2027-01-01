@@ -69,10 +69,16 @@ export function choice(options, chosen, change, extra = {}) {
 // options: [[key, text, second line]], free: a typed name counts as well.
 export function picker(options, chosen, change, { id, free, label, empty = "Bitte wählen", cls = "" } = {}) {
   const text = options.find(([key]) => key === chosen)?.[1] ?? (chosen || empty);
-  return el("button", {
+  const node = el("button", {
     id, type: "button", class: `pick ${cls} ${chosen ? "" : "empty"}`, role: "combobox", "aria-haspopup": "listbox", "aria-expanded": "false", "aria-label": label, "data-value": chosen,
     onclick: (event) => openMenu(event.currentTarget, options, chosen, change, free),
   }, el("span", { class: "cut" }, text), icon("chevron-down"));
+  // Drawn again below its open menu
+  if (id && menu?.anchor.id === id) {
+    menu.anchor = node;
+    node.setAttribute("aria-expanded", "true");
+  }
+  return node;
 }
 
 let menu = null;
@@ -137,7 +143,7 @@ function openMenu(anchor, options, chosen, change, free) {
     if (below >= 260 || below >= place.top) Object.assign(box.style, { top: `${place.bottom + 2}px`, maxHeight: `${Math.min(420, below)}px` });
     else Object.assign(box.style, { bottom: `${innerHeight - place.top + 2}px`, maxHeight: `${Math.min(420, place.top - 8)}px` });
   }
-  const outside = (event) => { if (!box.contains(event.target) && !anchor.contains(event.target)) closeMenu(); };
+  const outside = (event) => { if (!box.contains(event.target) && !menu?.anchor.contains(event.target)) closeMenu(); };
   document.addEventListener("pointerdown", outside, true);
   menu = { box, anchor, outside };
   anchor.setAttribute("aria-expanded", "true");

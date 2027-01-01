@@ -616,7 +616,7 @@ async def test_zoom_and_keys(page, data):
 async def test_compare(page, app, ha, influx, data):
     other = f"sensor.ui_twin_{page.device}"
     name = f"Zwilling {page.device}"
-    start = NOW - 30 * DAY * SECOND
+    start = (await rows(influx, data))[0][0]
     lines = [
         f"{tags(other)} value={(i % 24 + 100) / 1000!r} {start + i * HOUR}"
         for i in range(30 * 24 - 2)
@@ -814,6 +814,35 @@ async def test_running_job_and_problem(page, app, influx, ha):
 
 async def job_row(page, title):
     return page.locator(f"#main .row:has-text('{title}')").first
+
+
+async def test_menu_survives_a_redraw(page, data):
+    """The list of measurements comes late and the page is drawn again."""
+
+    async def late(route):
+        await asyncio.sleep(2)
+        await route.continue_()
+
+    await page.route("**/api/measurements", late)
+    async with page.expect_response("**/api/measurements"):
+        await job(page, "Daten übernehmen")
+        button = page.locator("#job-entity")
+        await button.click()
+        await expect(button).to_have_attribute("aria-expanded", "true")
+        before = await button.element_handle()
+    for _ in range(50):
+        if not await before.evaluate("node => node.isConnected"):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        pytest.fail("The page was not drawn again")
+    await expect(page.locator(".menu")).to_be_visible()
+    await expect(button).to_have_attribute("aria-expanded", "true")
+    await page.keyboard.press("Escape")
+    await expect(page.locator(".menu")).to_have_count(0)
+    await expect(button).to_have_attribute("aria-expanded", "false")
+    await expect(button).to_be_focused()
+    await page.unroute_all(behavior="wait")
 
 
 async def test_queue(page, app, ha, influx):
