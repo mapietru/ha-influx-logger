@@ -3,7 +3,8 @@
 
 import { bars, chart } from "./chart.js";
 import { go, renderPage } from "./app.js";
-import { journalRow, loadValues } from "./entity.js";
+import { journalRow } from "./entity.js";
+import { active, cancelButton, follow, loadJobs, openEntity, progress, queuePage, queueRow, submit, titleOf, undo, working } from "./jobs.js";
 import { loadEntities } from "./list.js";
 import { $, state } from "./state.js";
 import { amount, amountOf, block, button, duration, encoded, german, headline, icon, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
@@ -12,6 +13,7 @@ import { api, el, formatNumber, formatTime, formatValue, nsToMs, parseNumber, to
 const DAY = 86400000;
 const isNumber = (e) => Boolean(e.unit) || (e.state !== "" && Number.isFinite(Number(e.state)));
 const nameOf = (id) => state.entities.find((e) => e.id === id)?.name ?? id;
+const isCopy = (id) => Boolean(state.entities.find((e) => e.id === id)?.copy);
 const byMeasurement = (name) => state.measurements?.find((m) => m.name === name)?.entity ?? state.entities.find((e) => e.id === name)?.id;
 
 export function ageText(days) {
@@ -24,7 +26,7 @@ export const condenseText = (r) => `${ageText(r.days)}, ${r.method === "equal" ?
 
 // --- fields of the forms ------------------------------------------------------
 
-const entityOptions = (filter = () => true) => state.entities.filter((e) => e.on && filter(e)).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name, e.id]);
+const entityOptions = (filter = () => true) => state.entities.filter((e) => (e.on || e.copy) && filter(e)).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name, e.id]);
 
 function pickEntity(f, title, options, extra = "") {
   // An entity that is not recorded can be opened from its page as well
@@ -135,9 +137,9 @@ export const JOBS = {
         pickEntity(f, "Entität", [["", equal ? "Alle aufgezeichneten" : "Alle aufgezeichneten Zahlen"], ...entityOptions(equal ? undefined : isNumber)]),
         row("Werte", "Neuere bleiben unverändert", picker([...new Set([...AGES, f.days])].sort((a, b) => a - b).map((days) => [String(days), ageText(days)]), String(f.days), (days) => change({ days: Number(days) }), { id: "job-days" }), { label: "job-days" }),
         equal
-          ? row("Mindestens ein Wert alle", "Damit in Grafana keine Lücken entstehen. Größere Pausen bleiben, wie sie sind.", picker([60, 300, 600, 1800, 3600, 21600, 86400].map((n) => [String(n), duration(n)]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" })
-          : row("Zusammenfassen auf", "Mittelwert nach Zeit, dazu logger_min und logger_max. Zähler behalten ihren Stand.", picker([15, 30, 60, 300, 900, 3600].map((n) => [String(n), duration(n)]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" }),
-        switchRow(f, "rule", "Künftig automatisch", "Jede Nacht für Werte, die so alt geworden sind"),
+          ? row("Mindestens ein Wert alle", "Damit in Grafana keine Lücken entstehen. Größere Pausen bleiben, wie sie sind.", picker([5, 10, 30, 60, 300, 600, 1800, 3600, 21600, 86400].map((n) => [String(n), duration(n)]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" })
+          : row("Zusammenfassen auf", "Mittelwert nach Zeit, dazu logger_min und logger_max. Zähler behalten ihren Stand.", picker([5, 10, 15, 30, 60, 300, 900, 3600].map((n) => [String(n), duration(n)]), String(f.seconds), (seconds) => change({ seconds: Number(seconds) }), { id: "job-seconds" }), { label: "job-seconds" }),
+        isCopy(f.entity) ? null : switchRow(f, "rule", "Künftig automatisch", "Jede Nacht für Werte, die so alt geworden sind"),
         state.condensed.length ? [el("h3", {}, "Läuft schon automatisch"), state.condensed.map((r) => row(nameOf(r.id), condenseText(r), button("Beenden", async () => {
           await api("condense/stop", "POST", { id: r.id });
           state.condensed = await api("condense");
@@ -145,7 +147,7 @@ export const JOBS = {
         })))] : null,
       ];
     },
-    body: (f) => ({ entity: f.entity, days: f.days, method: f.method, seconds: f.seconds, rule: f.rule }),
+    body: (f) => ({ entity: f.entity, days: f.days, method: f.method, seconds: f.seconds, rule: f.rule && !isCopy(f.entity) }),
     preview: (f, p) => [
       p.charts.length ? [el("h3", {}, `Beispiel: ${nameOf(p.example)}`), legendChart(p) || el("p", { class: "hint" }, "Texte ohne Zahl haben keine Kurve.")] : el("p", { class: "none" }, !p.before ? "So alte Werte gibt es noch nicht." : f.method === "equal" ? "Hier gibt es keine überflüssigen gleichen Werte." : "Diese Werte sind schon so dicht oder dünner."),
       p.before ? bars([{ name: "vorher", count: p.before }, { name: p.estimated ? "danach, etwa" : "danach", count: p.after }]) : null,
@@ -154,8 +156,9 @@ export const JOBS = {
     ],
     effect(f, p) {
       const less = p.before > p.after;
-      if (!less && !f.rule) return { text: "Es gibt nichts zu verdichten." };
-      return { ok: true, go: less ? "Verdichten" : "Einrichten", text: [less ? el("b", {}, `Aus ${formatNumber(p.before)} Werten werden ${p.estimated ? "etwa " : ""}${formatNumber(p.after)}. `) : "Jetzt gibt es nichts zu verdichten. ", less ? "Eine Sicherung bleibt 30 Tage. " : "", f.rule ? "Danach läuft es nachts von selbst." : ""] };
+      const rule = f.rule && !isCopy(f.entity);
+      if (!less && !rule) return { text: "Es gibt nichts zu verdichten." };
+      return { ok: true, go: less ? "Verdichten" : "Einrichten", text: [less ? el("b", {}, `Aus ${formatNumber(p.before)} Werten werden ${p.estimated ? "etwa " : ""}${formatNumber(p.after)}. `) : "Jetzt gibt es nichts zu verdichten. ", less ? "Eine Sicherung bleibt 30 Tage. " : "", rule ? "Danach läuft es nachts von selbst." : ""] };
     },
   },
   map: {
@@ -255,6 +258,26 @@ export const JOBS = {
       return { ok: true, danger: f.action === "delete", go: f.action === "delete" ? "Löschen" : "Ändern", text: el("b", {}, `${amount(p.count)} ${p.count === 1 ? "wird" : "werden"} ${f.action === "delete" ? "gelöscht" : "geändert"}.`) };
     },
   },
+  copy: {
+    icon: "content-copy", title: "Messreihe kopieren", text: "Zum gefahrlosen Ausprobieren, das Original bleibt", go: "Kopieren",
+    start: () => ({ measurement: "", name: "", days: 0 }),
+    form(f) {
+      const all = state.measurements, name = textInput(f.name, state.job.preview?.name ?? "Vorschlag der App", { id: "job-name" });
+      name.addEventListener("change", run(() => change({ name: name.value.trim() })));
+      const options = (all ?? []).map((m) => [m.name, m.entity || m.copy ? nameOf(m.entity ?? m.name) : m.name, m.name]);
+      const known = !f.measurement || options.some(([key]) => key === f.measurement) ? options : [[f.measurement, f.measurement], ...options];
+      return [
+        row("Messreihe", "", picker(known, f.measurement, (measurement) => change({ measurement, name: "" }), { id: "job-measurement", cls: "long", empty: all ? "Bitte wählen" : "wird geladen" }), { label: "job-measurement", cls: "wide" }),
+        row("Name der Kopie", "So heißt sie in InfluxDB und in der Liste", name, { label: "job-name", cls: "wide" }),
+        row("Werte", "", picker([["0", "Alle"], ["7", "Letzte 7 Tage"], ["30", "Letzte 30 Tage"], ["365", "Letzte 12 Monate"]], String(f.days), (days) => change({ days: Number(days) }), { id: "job-days" }), { label: "job-days" }),
+        el("p", { class: "hint" }, "In die Kopie wird nichts Neues geschrieben. Alle Aufträge gehen auch mit ihr, sie steht unter „Entitäten“ in der Gruppe „Kopien“. Nach dem Test einfach löschen."),
+      ];
+    },
+    body: (f) => (f.measurement ? { measurement: f.measurement, name: f.name, from: f.days ? Date.now() - f.days * DAY : 0 } : "Bitte eine Messreihe wählen."),
+    preview: (f, p) => [legendChart(p) || noChart(), row("Neue Messreihe", p.name, value(`${amount(p.count)}, ${p.fields === 1 ? "1 Feld" : `${p.fields} Felder`}`))],
+    effect: (f, p) => ({ ok: true, text: [el("b", {}, `${amount(p.count)} ${p.count === 1 ? "wird" : "werden"} kopiert. `), "Das Original bleibt, wie es ist."] }),
+    order: (f, p) => ({ measurement: f.measurement, name: p.name, from: f.days ? Date.now() - f.days * DAY : 0 }),
+  },
   drop: {
     icon: "delete-outline", title: "Messreihen löschen", text: "Komplett aus der Datenbank, samt Name", go: "Löschen",
     start: () => ({ names: [], backup: true, query: "" }),
@@ -263,8 +286,8 @@ export const JOBS = {
       const all = state.measurements;
       const line = (m) => el("label", { class: "row" },
         el("input", { type: "checkbox", checked: chosen.has(m.name), onchange: run((event) => change({ names: event.target.checked ? [...f.names, m.name] : f.names.filter((x) => x !== m.name) })) }),
-        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)),
-        m.entity || chosen.has(m.name) ? null : button("Behalten", async () => {
+        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : m.copy ? "Kopie, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)),
+        m.entity || m.copy || chosen.has(m.name) ? null : button("Behalten", async () => {
           await api("measurements/keep", "POST", { name: m.name, on: true });
           state.measurements = await api("measurements");
           renderPage();
@@ -363,12 +386,12 @@ function loadFields(f) {
 
 export function openJob(kind, form = {}) {
   const old = state.job;
-  if (kind === "held") state.job = { kind };
+  if (kind === "held" || kind === "queue") state.job = { kind };
   // A job that was not started keeps its form
   else if (old?.kind === kind && !Object.keys(form).length) return go("care");
   else state.job = { kind, form: { ...JOBS[kind].start(), ...form }, preview: null, error: "", request: 0, from: state.page === "list" ? state.selected : null };
   run(() => go("care"))();
-  if (kind !== "held") plan(0);
+  if (kind !== "held" && kind !== "queue") plan(0);
 }
 
 async function change(update) {
@@ -376,7 +399,7 @@ async function change(update) {
   Object.assign(job.form, update);
   if ("entity" in update) job.form.fields = job.kind === "change" ? null : job.form.fields;
   if (job.kind === "outliers" && "points" in update) job.form.spared = null;
-  job.done = null;
+  Object.assign(job, { done: null, id: null });
   document.activeElement?.blur();
   plan();
 }
@@ -408,42 +431,18 @@ function plan(delay = 250) {
 async function start() {
   const { job } = state, spec = JOBS[job.kind];
   const body = spec.order ? spec.order(job.form, job.preview) : job.body;
-  state.running = (await api("job", "POST", { kind: job.kind, ...body })).job;
-  job.started = true;
-  renderPage();
-  await follow();
+  await submit({ kind: job.kind, ...body }, ({ id }) => { job.id = id; });
 }
 
-export async function undo(id) {
-  state.running = (await api("job", "POST", { kind: "undo", id })).job;
-  if (state.page === "care") renderPage();
-  await follow();
-  toast(state.running.state === "done" ? state.running.text : state.running.error || state.running.text);
-}
-
-// Until the job is over, then everything that may have changed is read again
-let following = null;
-export function follow() {
-  following ??= (async () => {
-    try {
-      while (state.running?.state === "running") {
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        state.running = (await api("job")).job;
-        if (state.page === "care") renderBar();
-      }
-    } finally {
-      following = null;
-    }
-    const { job } = state;
-    if (job?.started) Object.assign(job, { started: false, done: state.running });
-    await loadCare();
-    if (state.selected && state.detail) await loadValues();
-  })();
-  return following;
+// Another job has changed the values this preview shows
+export function refreshPreview() {
+  const { job } = state;
+  if (job?.form && !job.id && state.page === "care") plan(0);
 }
 
 export async function loadCare() {
-  [state.journal, state.held, state.condensed] = await Promise.all([api("journal"), api("held"), api("condense"), loadEntities()]);
+  [state.journal, state.held, state.condensed] = await Promise.all([api("journal"), api("held"), api("condense"), loadEntities(), loadJobs()]);
+  if (active().length) follow();
   if (state.page === "care") renderPage();
   try {
     state.measurements = await api("measurements");
@@ -458,6 +457,7 @@ export function carePane() {
   const groups = new Set();
   const entries = state.journal.filter((e) => !e.group || (!groups.has(e.group) && groups.add(e.group)));
   return [
+    block("Aufgaben", queueRow(() => openJob("queue"), current === "queue")),
     block("Zu entscheiden", row("Zurückgehaltene Werte", state.held.length ? `${amount(state.held.length)} mit unmöglichem Sprung` : "Nichts offen", null, { icon: "alert-circle-outline", go: () => openJob("held"), cls: current === "held" ? "cur" : "" })),
     block("Aufträge", Object.entries(JOBS).map(([kind, job]) => row(job.title, job.text, null, { icon: job.icon, go: () => openJob(kind), cls: current === kind ? "cur" : "" }))),
     block("Protokoll",
@@ -476,6 +476,7 @@ export function carePage() {
   const { job } = state;
   if (!job) return [headline("Datenpflege", "Links einen Auftrag wählen. Nichts ändert sich, bevor du die Vorschau bestätigst.")];
   if (job.kind === "held") return heldPage();
+  if (job.kind === "queue") return queuePage();
   const spec = JOBS[job.kind], p = job.preview;
   return [
     headline(spec.title, spec.text, { back: closeJob }),
@@ -486,32 +487,32 @@ export function carePage() {
   ];
 }
 
-function renderBar() {
-  const box = $("jobbar");
-  if (box) refill(box, bar());
-}
+const again = () => { Object.assign(state.job, { done: null, id: null }); plan(0); };
 
 function bar() {
-  const { job, running } = state, spec = JOBS[job.kind];
-  if (running?.state === "running") {
-    const share = running.total ? Math.min(100, Math.round((running.done / running.total) * 100)) : 0;
+  const { job } = state, spec = JOBS[job.kind], now = working();
+  const own = job.id && !job.done ? state.jobs.find((x) => x.id === job.id) : null;
+  if (own?.state === "running") return [el("span", { class: "grow" }, el("b", {}, `${own.title}: `), progress(own)), cancelButton(own), button("Weiterer Auftrag", again)];
+  if (own?.state === "waiting") {
+    const before = active().findIndex((x) => x.id === own.id);
     return [
-      el("span", { class: "grow" }, el("b", {}, `${running.title}: `), running.total ? `${formatNumber(running.done)} von ${formatNumber(running.total)}` : "läuft", el("progress", { max: 100, value: running.total ? share : null })),
-      running.kind === "undo" ? null : button("Abbrechen", async () => { await api("job/cancel", "POST"); toast("Wird abgebrochen, alles kommt zurück."); }),
+      el("span", { class: "grow" }, el("b", {}, "Wartet. "), before === 1 ? `Vorher läuft noch „${titleOf(now ?? active()[0])}“.` : `${before} andere sind vorher dran.`),
+      cancelButton(own), button("Weiterer Auftrag", again, "main"),
     ];
   }
   if (job.done) {
     const ok = job.done.state === "done", entry = ok && job.done.entry && state.journal.some((e) => e.id === job.done.entry) ? job.done.entry : null;
+    const made = ok && job.done.made;
     return [
       el("span", { class: `grow done ${ok ? "good" : "bad"}` }, icon(ok ? "check-circle-outline" : "alert-circle-outline"), el("span", {}, el("b", {}, ok ? "Erledigt. " : "Nicht erledigt. "), job.done.text || job.done.error)),
-      entry ? button("Rückgängig", async () => { await undo(entry); job.done = null; plan(0); }) : null,
-      job.from && ok ? button("Verlauf ansehen", async () => { await go("list"); }) : null,
-      button("Neuer Auftrag", () => { job.done = null; plan(0); }, "main"),
+      entry ? button("Rückgängig", async () => { await undo(entry); if (state.job === job) again(); }) : null,
+      made ? button("Kopie ansehen", () => openEntity(made)) : job.from && ok ? button("Verlauf ansehen", async () => { await go("list"); }) : null,
+      button("Neuer Auftrag", again, "main"),
     ];
   }
   const effect = job.preview && !job.error && !job.hint ? spec.effect(job.form, job.preview) : { text: "Nichts ändert sich, bevor du hier bestätigst." };
   return [
-    el("span", { class: "grow" }, effect.text),
+    el("span", { class: "grow" }, effect.text, now ? el("span", { class: "mut" }, ` Gerade läuft „${titleOf(now)}“, dieser Auftrag kommt danach.`) : null),
     button(effect.go ?? spec.go, start, effect.danger ? "danger" : "main", { id: "job-go", disabled: !effect.ok || job.loading }),
   ];
 }

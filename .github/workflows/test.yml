@@ -6,7 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Weekly against the current Home Assistant, breaking changes show up early
+    # Weekly against the current Home Assistant and its beta, which is there some
+    # days before each monthly release. Breaking changes show up early.
     - cron: "17 4 * * 1"
 
 permissions:
@@ -14,6 +15,13 @@ permissions:
 
 jobs:
   test:
+    name: Home Assistant ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: >-
+          ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'),
+          github.event_name) && '["stable", "beta"]' || '["stable"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -37,7 +45,7 @@ jobs:
         run: |
           cp -r tests/ha /tmp/ha
           docker run -d --name ha --network host -v /tmp/ha:/config \
-            ghcr.io/home-assistant/home-assistant:stable
+            ghcr.io/home-assistant/home-assistant:${{ matrix.version }}
           timeout 180 sh -c \
             'until curl -sf http://127.0.0.1:8123/api/onboarding; do sleep 2; done'
           sleep 5

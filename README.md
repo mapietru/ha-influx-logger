@@ -31,7 +31,7 @@ automatischen Test, der ohne die Änderung fehlschlägt.
 
 Die Tests in `tests/test_live*.py` und `tests/test_ui.py` brauchen ein frisches Home Assistant und eine InfluxDB 1.x,
 siehe `tests/conftest.py`, die Klick-Tests dazu `playwright install chromium`. Auf GitHub laufen sie bei jeder Änderung und einmal pro Woche
-gegen die aktuelle Version von Home Assistant.
+gegen die aktuelle Version und die Beta von Home Assistant.
 
 | Modul | Aufgabe |
 | --- | --- |
@@ -41,9 +41,12 @@ gegen die aktuelle Version von Home Assistant.
 | `influx_v1.py` | gesamter Zugriff auf InfluxDB 1.x |
 | `buffer.py`, `writer.py` | Puffer und Schreiben |
 | `care.py` | Aufträge für gespeicherte Werte |
+| `jobs.py` | Warteschlange der Aufträge |
+| `copies.py` | Kopien von Messreihen |
 | `sources.py`, `condense.py` | Quellen zum Übernehmen, Verdichten |
 | `guard.py`, `held.py` | Fehlwerte erkennen und zurückhalten |
 | `overview.py` | Stundenwerte für schnelle lange Graphen |
 | `stats.py` | Schreibmengen und Größe |
+| `sizes.py` | geschätzte Größe je Messreihe |
 | `journal.py` | Sicherung vor Eingriffen, Protokoll |
 | `web.py`, `static/` | Oberfläche |

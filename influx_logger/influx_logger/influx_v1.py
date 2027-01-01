@@ -88,6 +88,8 @@ class InfluxV1:
         self.connection = connection
         self.overview = overview
         self.version = ""
+        # Measurements that were changed by an intervention, for the sizes
+        self.changed: set[str] = set()
 
     async def _request(
         self,
@@ -127,6 +129,7 @@ class InfluxV1:
 
     def touch(self, measurement: str, start: int = 0, end: int = 2**62) -> None:
         """Stored values are about to change, forget what was remembered."""
+        self.changed.add(measurement)
         if self.overview:
             self.overview.touch(measurement, start, end)
 
@@ -252,16 +255,22 @@ class InfluxV1:
         return tuple(series[0]["values"][0]) if series else None
 
     async def _field_types(self, measurement: str) -> dict[str, str]:
-        types: dict[str, str] = {}
-        results = await self.query(f"SHOW FIELD KEYS FROM {ident(measurement)}")
+        found = await self.all_fields(f" FROM {ident(measurement)}")
+        return found.get(measurement, {})
+
+    async def all_fields(self, source: str = "") -> dict[str, dict[str, str]]:
+        """Fields with their type of every measurement."""
+        found: dict[str, dict[str, str]] = {}
+        results = await self.query(f"SHOW FIELD KEYS{source}")
         for series in results[0].get("series", []):
+            types = found.setdefault(series["name"], {})
             for name, kind in series["values"]:
                 known = types.get(name)
                 if known is None or _FIELD_ORDER.get(kind, 9) < _FIELD_ORDER.get(
                     known, 9
                 ):
                     types[name] = kind
-        return types
+        return found
 
     @staticmethod
     def _range(start: int, end: int) -> str:
@@ -550,6 +559,31 @@ class InfluxV1:
             for name in names
         ]
         return max(counts, default=0)
+
+    async def counts(
+        self, measurement: str, start: int = 0, end: int = 2**62
+    ) -> dict[str, int]:
+        """Number of values of every field, leaves out empty ones."""
+        results = await self.query(
+            f"SELECT count(*) FROM {ident(measurement)} WHERE {self._range(start, end)}",
+            patient=True,
+        )
+        if not (series := results[0].get("series")):
+            return {}
+        names = [name.removeprefix("count_") for name in series[0]["columns"]]
+        row = zip(names, series[0]["values"][0], strict=True)
+        return {name: count for name, count in list(row)[1:] if count}
+
+    async def copy_range(self, source: str, target: str, start: int, end: int) -> int:
+        """Copy all points incl. tags inside the database, returns their number."""
+        self.touch(target, start, end)
+        results = await self.query(
+            f"SELECT * INTO {ident(target)} FROM {ident(source)}"
+            f" WHERE {self._range(start, end)} GROUP BY *",
+            write=True,
+        )
+        series = results[0].get("series")
+        return series[0]["values"][0][1] if series else 0
 
     async def slots(
         self, measurement: str, name: str, start: int, end: int, seconds: int

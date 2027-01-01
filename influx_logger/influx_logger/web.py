@@ -275,6 +275,16 @@ async def _journal(request: web.Request) -> web.Response:
     return _json(request.app[SERVICE].journal.everything())
 
 
+@routes.get("/api/sizes")
+async def _sizes(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].largest())
+
+
+@routes.post("/api/sizes")
+async def _recount(request: web.Request) -> web.Response:
+    return _json(await request.app[SERVICE].largest(recount=True))
+
+
 @routes.get("/api/measurements")
 async def _measurements(request: web.Request) -> web.Response:
     return _json(await request.app[SERVICE].care.measurements())
@@ -313,7 +323,7 @@ async def _receive(request: web.Request) -> web.Response:
 
 @routes.get("/api/job")
 async def _job(request: web.Request) -> web.Response:
-    return _json({"job": request.app[SERVICE].care.status()})
+    return _json(request.app[SERVICE].care.list())
 
 
 @routes.post("/api/job")
@@ -328,7 +338,8 @@ async def _preview(request: web.Request) -> web.Response:
 
 @routes.post("/api/job/cancel")
 async def _cancel(request: web.Request) -> web.Response:
-    request.app[SERVICE].care.cancel()
+    data = await request.json() if request.can_read_body else {}
+    request.app[SERVICE].care.cancel(data.get("id"))
     return _json()
 
 

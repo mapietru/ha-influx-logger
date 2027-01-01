@@ -811,6 +811,129 @@ async def test_running_job_and_problem(page, app, influx, ha):
     )
 
 
+async def job_row(page, title):
+    return page.locator(f"#main .row:has-text('{title}')").first
+
+
+async def test_queue(page, app, ha, influx):
+    """Two jobs, the second one waits, is struck out, and the list tells it all."""
+    names = {}
+    for key, days in (("lang", 40), ("kurz", 3)):
+        entity_id = f"sensor.ui_queue_{key}_{page.device}"
+        name = names[key] = f"Schlange {key} {page.device}"
+        await ha.state(entity_id, 1, friendly_name=name, unit_of_measurement="W")
+        await app.enable(entity_id)
+        start = NOW - (days + 2) * DAY * SECOND
+        await write(influx, [f"{tags(entity_id)} value={i % 97} {start + i * 15 * SECOND}"
+                             for i in range(days * 5760)])  # fmt: skip
+    await asyncio.sleep(1.5)
+    await job(page, "Alte Werte verdichten")
+    for key in ("lang", "kurz"):
+        await pick(page, "#job-entity", f"sensor.ui_queue_{key}_{page.device}")
+        await pick(page, "#job-days", "1")
+        # The new short slots
+        await pick(page, "#job-seconds", "60" if key == "lang" else "5")
+        await pick(page, "#job-seconds", "300" if key == "lang" else "60")
+        await expect(page.locator("#jobbar")).to_contain_text("Aus ")
+        await expect(page.locator("#job-go")).to_be_enabled()
+        await page.click("#job-go")
+        if key == "lang":
+            await expect(page.locator("#jobbar progress")).to_be_visible()
+            await page.click("#jobbar button:text-is('Weiterer Auftrag')")
+            await expect(page.locator("#jobbar")).to_contain_text("kommt danach")
+    await expect(page.locator("#jobbar")).to_contain_text("Wartet.")
+    await expect(page.locator("#tabs em.busy")).to_have_text("2")
+    await fits(page)
+    if page.device == "phone":
+        await page.click("#main .back")
+    await expect(page.locator("#side .queue")).to_contain_text("1 läuft, 1 wartet")
+    await page.click("#side .queue")
+    await expect(page.locator("#main h1")).to_have_text("Aufgaben")
+    await fits(page)
+    running = await job_row(page, names["lang"])
+    await expect(running.locator("progress")).to_be_visible()
+    await running.locator("button:text-is('Abbrechen')").hover()
+    await page.click("#main .row:has-text('kurz') button:text-is('Streichen')")
+    await expect(await job_row(page, names["kurz"])).to_contain_text("gestrichen")
+    await expect(await job_row(page, names["lang"])).to_contain_text(
+        "wurden", timeout=30000
+    )
+    await expect(page.locator("#tabs em.busy")).to_have_count(0)
+    await fits(page)
+    await running.locator("button:text-is('Rückgängig')").click()
+    await expect(page.locator("#toast")).to_contain_text("zurückgenommen", timeout=30000)
+
+
+async def test_copy(page, app, influx, data):
+    """Copy, compare with the original, condense the copy and delete it."""
+    original = await rows(influx, data)
+    await entity(page, "Pumpe Leistung")
+    await page.click("#main .row:has-text('Messreihe kopieren')")
+    await expect(page.locator("#main h1")).to_have_text("Messreihe kopieren")
+    name = f"sensor.ui_test_{page.device}"
+    await page.fill("#job-name", name)
+    await page.press("#job-name", "Enter")
+    await expect(page.locator("#jobbar")).to_contain_text("Das Original bleibt")
+    await expect(page.locator("#main .row:has-text('Neue Messreihe')")).to_contain_text(
+        name
+    )
+    await confirm(page, "werden kopiert")
+    await page.click("#jobbar button:text-is('Kopie ansehen')")
+    await expect(page.locator("#main h1")).to_have_text("Pumpe Leistung, Kopie")
+    await expect(page.locator("#main .switch")).to_have_count(0)
+    await page.click("#main .seg button:text-is('30 T')")
+    await expect(page.locator("#main .ends").first).to_contain_text("Anzahl")
+    await fits(page)
+    await page.click("#main button:text-is('Mit Original vergleichen')")
+    await expect(page.locator(".compare")).to_contain_text("Abweichung im Mittel")
+    await page.click("#main .row:has-text('Alte Werte verdichten')")
+    await expect(page.locator("#job-entity")).to_have_attribute("data-value", name)
+    await expect(page.locator("#main .row:has-text('Künftig')")).to_have_count(0)
+    await pick(page, "#job-days", "1")
+    await pick(page, "#job-seconds", "3600")
+    await expect(page.locator("#jobbar")).to_contain_text("nichts zu verdichten")
+    # In the list the copies have a group of their own
+    await area(page, "list")
+    if page.device == "phone":
+        await page.click("#main .back")
+    await page.fill("#search", name)
+    await expect(page.locator("#rows .group")).to_have_count(1)
+    await expect(page.locator("#rows .group")).to_contain_text("Kopien")
+    await page.click(".eb:has-text('Kopie')")
+    await page.click("#main button:text-is('Kopie löschen')")
+    await confirm(page, "verschwindet")
+    await area(page, "list")
+    if page.device == "phone" and await page.locator("#main .back").is_visible():
+        await page.click("#main .back")
+    await page.fill("#search", name)
+    await expect(page.locator("#rows .eb")).to_have_count(0)
+    after = await rows(influx, data)
+    assert [x for x in after if x in original] == original
+
+
+async def test_largest_measurements(page, app, data):
+    await app.request("POST", "sizes", {})
+    await area(page, "status")
+    block = page.locator("#main .block:has(h2:text-is('Größte Messreihen'))")
+    await expect(block).to_contain_text("Geschätzt", timeout=40000)
+    shown = block.locator(".sized")
+    assert 1 <= await shown.count() <= 10
+    await fits(page)
+    more = block.locator("button:has-text('zeigen')")
+    if await more.count():
+        await more.click()
+        await expect(more).to_have_text("Weniger zeigen")
+    line = shown.filter(has_text="Pumpe Leistung").first
+    await expect(line).to_contain_text("Werte")
+    await line.locator("button:text-is('Verdichten')").click()
+    await expect(page.locator("#job-entity")).to_have_attribute("data-value", data)
+    await area(page, "status")
+    line = shown.filter(has_text="ui.verwaist").first
+    await line.locator("button:text-is('Löschen')").click()
+    await expect(page.locator("#main h1")).to_have_text("Messreihen löschen")
+    await expect(page.locator("#main")).to_contain_text("ui.verwaist")
+
+
 async def test_direct_link(browser, app, data):
     """Inside of Home Assistant the address chooses the entity."""
     page = await browser.new_page()

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0
+
+**Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
+sie sind. Kein Auftrag startet von selbst.
+
+Neu
+
+- Aufgaben: Aufträge stellen sich an, statt abgelehnt zu werden. Die Liste zeigt, was läuft, was
+  wartet und was die letzten 30 Aufträge ergeben haben, auch das nächtliche Verdichten
+- Messreihe kopieren: zum gefahrlosen Ausprobieren. Alle Aufträge, der Verlauf und der Vergleich
+  mit dem Original gehen auch mit der Kopie
+- Größte Messreihen unter „Status“, mit direktem Weg zum Verdichten oder Löschen
+- Verdichten auf 5 und 10 Sekunden
+
+Geändert
+
+- Verdichten auf kurze Abstände: Bei sehr vielen Werten ist die Zahl in der Vorschau geschätzt
+
+Behoben
+
+- Beim Verdichten zählte ein Wert, der genau mit dem Beginn eines Abschnitts endete, noch bei
+  `logger_min` und `logger_max` dieses Abschnitts mit
+- Ein Klick auf „Abbrechen“ genau beim Aktualisieren der Anzeige konnte ins Leere gehen
+
 ## 0.5.0
 
 **Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie

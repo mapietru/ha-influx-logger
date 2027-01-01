@@ -2,19 +2,13 @@
 
 import { bars, chart, hourBars } from "./chart.js";
 import { go, loadStatus, renderPage } from "./app.js";
-import { openJob, undo } from "./care.js";
-import { select } from "./entity.js";
+import { openJob } from "./care.js";
+import { openEntity, undo } from "./jobs.js";
 import { loadEntities } from "./list.js";
 import { groupedRows, ruleRows, RULES } from "./rules.js";
 import { state } from "./state.js";
 import { amount, block, button, formatSize, german, headline, inOrder, row, run, textInput, toast, value } from "./ui.js";
 import { api, el, formatAgo, formatNumber, formatTime, nsToMs } from "./util.js";
-
-
-async function openEntity(id) {
-  await go("list");
-  await select(id);
-}
 
 // Where the button of a message leads
 const TARGETS = {
@@ -23,9 +17,14 @@ const TARGETS = {
   silent: ["Öffnen", openEntity], unavailable: ["Öffnen", openEntity], refused: ["Öffnen", openEntity],
 };
 
+export async function loadSizes() {
+  state.sizes = await api("sizes");
+  if (state.page === "status") renderPage();
+}
+
 export async function loadStatusPage() {
   if (state.status?.configured) {
-    const [activity, facts, measurements] = await Promise.allSettled([api("activity"), api("database"), api("measurements")]);
+    const [activity, facts, measurements] = await Promise.allSettled([api("activity"), api("database"), api("measurements"), loadSizes()]);
     if (activity.value) state.activity = activity.value;
     state.facts = facts.value ?? { error: facts.reason.message };
     if (measurements.value) state.measurements = measurements.value;
@@ -55,7 +54,8 @@ export function statusPage() {
         }) : el("p", { class: "hint" }, "Nichts zu melden.")),
         block("Geschriebene Werte", el("p", { class: "big" }, el("b", {}, formatNumber(s.written.today)), " heute", s.written.average === null ? "" : `, im Schnitt ${formatNumber(Math.round(s.written.average))} am Tag`),
           a ? [hourBars(a.hours), el("p", { class: "hint" }, "Je Stunde, letzte 24 Stunden")] : null),
-        a?.writers.length ? block("Wer am meisten schreibt", bars(a.writers.map((w) => ({ name: w.name, count: w.count, go: () => openEntity(w.id) }))), el("p", { class: "hint" }, `Werte ${a.yesterday ? "gestern" : "heute"}. Antippen führt zu den Regeln.`)) : null),
+        a?.writers.length ? block("Wer am meisten schreibt", bars(a.writers.map((w) => ({ name: w.name, count: w.count, go: () => openEntity(w.id) }))), el("p", { class: "hint" }, `Werte ${a.yesterday ? "gestern" : "heute"}. Antippen führt zu den Regeln.`)) : null,
+        sizesBlock()),
       el("div", {}, databaseBlock(a),
         block("App",
           row("Aufgezeichnet", "", value(`${formatNumber(s.recording)} Entitäten`)),
@@ -65,6 +65,28 @@ export function statusPage() {
   ];
 }
 
+const MOST = 10, MORE = 200;
+// What takes the most space. An estimate, InfluxDB only knows the size of everything.
+function sizesBlock() {
+  const s = state.sizes;
+  if (!s || !state.status.configured) return null;
+  const counting = s.running ? `Werte werden gezählt, ${s.done} von ${s.total} Messreihen.` : "";
+  const line = (x) => {
+    const act = x.keep ? null : x.entity ? button("Verdichten", () => openJob("condense", { entity: x.entity, ...(x.number ? {} : { method: "equal", seconds: 600 }) }))
+      : button("Löschen", () => openJob("drop", { names: [x.name] }));
+    const what = `${amount(x.points)}${x.fields > 1 ? `, ${x.fields} Felder` : ""}${x.copy ? ", Kopie" : x.keep ? ", geschützt" : x.entity ? "" : ", nicht aufgezeichnet"}`;
+    const percent = `${new Intl.NumberFormat("de-DE", { maximumFractionDigits: x.share < 0.1 ? 1 : 0 }).format(x.share * 100)} %`;
+    return row(x.title, [what, el("i", { class: "share", style: `width:${Math.max(1, (x.share / s.items[0].share) * 100)}%` })], [value(x.size === null ? percent : formatSize(x.size), "size"), act], { cls: "sized" });
+  };
+  return block("Größte Messreihen",
+    (state.allSizes ? s.items.slice(0, MORE) : s.items.filter((x) => x.share >= 0.001).slice(0, MOST)).map(line),
+    s.error ? el("p", { class: "hint wrap" }, `Zählen nicht möglich. ${s.error}`) : null,
+    el("p", { class: "hint" }, counting || (s.items.length ? `Geschätzt aus der Zahl der Werte, InfluxDB nennt nur die Größe der ganzen Datenbank. Gezählt ${formatAgo(s.at)}.` : "Noch nicht gezählt.")),
+    s.running ? null : el("div", { class: "foot" },
+      s.items.length > MOST ? button(state.allSizes ? "Weniger zeigen" : `Alle ${Math.min(MORE, s.items.length)} zeigen`, () => { state.allSizes = !state.allSizes; renderPage(); }) : null,
+      button("Neu zählen", async () => { state.sizes = await api("sizes", "POST"); renderPage(); })));
+}
+
 function databaseBlock(a) {
   const f = state.facts;
   if (!state.status.configured) return block("Datenbank", el("p", { class: "hint" }, "Noch nicht eingetragen."), el("div", { class: "foot" }, button("Eintragen", () => go("settings"), "main")));
@@ -72,7 +94,7 @@ function databaseBlock(a) {
   if (f.error) return block("Datenbank", el("p", { class: "hint wrap" }, `Gerade keine Angaben. ${f.error}`));
   const hours = Number(/^(\d+)h/.exec(f.retention ?? "")?.[1] ?? 0);
   const sizes = (a?.sizes ?? []).map(([day, size]) => [new Date(`${day}T12:00:00`).getTime(), size / 1e6]);
-  const orphans = state.measurements?.filter((m) => !m.entity && !m.keep) ?? [];
+  const orphans = state.measurements?.filter((m) => !m.entity && !m.keep && !m.copy) ?? [];
   const growth = a?.growth;
   return block(`Datenbank ${f.database}`,
     f.size === null || f.size === undefined ? null : el("p", { class: "big" }, el("b", {}, formatSize(f.size)), growth > 0 ? ` plus etwa ${formatSize(growth)} am Tag, ${formatSize(growth * 365)} im Jahr` : growth === null || growth === undefined ? " Der Zuwachs ist nach einem Tag bekannt" : " zuletzt ohne Zuwachs"),

@@ -39,10 +39,13 @@ export const state = {
   adding: {},
   // Stored values with another number than now: {id, count}
   stored: null,
-  // Page of a job: {kind, form, preview, error, ...} or {kind: "held"}
+  // Page of a job: {kind, form, preview, error, ...} {kind: "held"} or {kind: "queue"}
   job: null,
-  // The job at work in the app, or the last one
-  running: null,
+  // All jobs of the app, oldest first, other work in the background and the next
+  // condensing by rule
+  jobs: [],
+  background: [],
+  planned: null,
   journal: [],
   held: [],
   condensed: [],
@@ -50,6 +53,9 @@ export const state = {
   status: null,
   activity: null,
   facts: null,
+  // Measurements by size
+  sizes: null,
+  allSizes: false,
   settings: null,
   proposals: [],
 };

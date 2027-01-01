@@ -226,6 +226,18 @@ path.c2 { stroke: var(--c2); }
 .jobbar { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 52px; padding: 10px 14px; border-top: 1px solid var(--line); background: var(--rail); }
 .done { display: flex; align-items: center; gap: 8px; }
 .stale { opacity: 0.5; }
+.progress { display: block; }
+#tabs em.busy { background: var(--c1); color: var(--bg); }
+.nosw { display: grid; place-items: center; flex: none; width: 52px; color: var(--sub); }
+.over .r { margin-left: auto; }
+.over .tx { flex: 1 1 260px; }
+.over.good > .ic { color: var(--good); }
+.over .tx > span, .sized .tx > span { color: var(--sub); }
+.share { display: block; height: 4px; margin-top: 4px; border-radius: 0 2px 2px 0; background: var(--c1); }
+.sized .tx { flex: 1; }
+.sized .r { flex: none; flex-wrap: nowrap; }
+.sized .size { min-width: 62px; }
+.sized .btn { min-width: 92px; }
 progress { display: block; width: 100%; height: 6px; margin-top: 5px; accent-color: var(--c1); }
 .log .r { max-width: none; flex: none; }
 
@@ -298,6 +310,8 @@ progress { display: block; width: 100%; height: 6px; margin-top: 5px; accent-col
   .row .seg button { flex: 1; padding: 0 4px; text-align: center; }
   .row.wide > .r, .row.wide > .r input:not([type="checkbox"]), .jobcols .row.wide > .r .pick, .row.wide > .r .pick { width: 100%; }
   .row.wide > .r .btn { flex: 1; }
+  .row.over > .r { width: auto; margin-left: 0; padding-left: 28px; }
+  .row.over > .r .btn { flex: none; }
   .r select, .inspector .r select, .inspector .r input:not([type="checkbox"]) { width: 178px; }
   .eh .grow { flex-basis: 100px; }
   .note .grow, .row.wide > input { flex-basis: 100%; }

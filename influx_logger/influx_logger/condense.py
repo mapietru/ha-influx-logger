@@ -15,9 +15,9 @@ from typing import Any
 from .lineproto import Point
 from .rules import FIELD_BOOL, FIELD_MAX, FIELD_MIN, FIELD_STATE, FIELD_VALUE, SECOND
 
-SLOTS = (15, 30, 60, 300, 900, 3600)
+SLOTS = (5, 10, 15, 30, 60, 300, 900, 3600)
 # Longest distance between two equal values
-DISTANCES = (60, 300, 600, 1800, 3600, 21_600, 86_400)
+DISTANCES = (5, 10, 30, 60, 300, 600, 1800, 3600, 21_600, 86_400)
 # Older values are not carried into a slot, in between there may be an outage
 CARRY_NS = 3600 * SECOND
 _DROPPED = ("logger_repeated", "logger_corrected", "logger_changed_by", "repeated")
@@ -90,7 +90,9 @@ class Condenser:
             if slot is None or slot.start != start:
                 if slot:
                     self._close(slot)
-                slot = self._slots[key] = self._open(start, self._previous.get(key))
+                slot = self._slots[key] = self._open(
+                    start, self._previous.get(key), point.ts
+                )
             self._include(slot, point)
             self._previous[key] = point
 
@@ -110,14 +112,17 @@ class Condenser:
         result.sort(key=lambda point: point.ts)
         return result
 
-    def _open(self, start: int, previous: Point | None) -> _Slot:
+    @staticmethod
+    def _open(start: int, previous: Point | None, first: int) -> _Slot:
         slot = _Slot(start)
         if previous and start - previous.ts <= CARRY_NS:
             for name, value in previous.fields.items():
                 if _measured(name, value, previous):
                     slot.sums[name] = _Sum(start, float(value))
-            value = float(previous.fields[FIELD_VALUE])
-            slot.extremes(value, value)
+            if first > start:
+                # Otherwise it was over when the slot began
+                value = float(previous.fields[FIELD_VALUE])
+                slot.extremes(value, value)
         return slot
 
     @staticmethod

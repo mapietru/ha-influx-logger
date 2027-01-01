@@ -1,9 +1,10 @@
 // Frame of the page: areas, refresh and the way into Home Assistant
 
-import { carePage, carePane, follow, loadCare } from "./care.js";
+import { carePage, carePane, loadCare } from "./care.js";
 import { idle, isFixed, keys, loadDetail, loadValues, renderEntity, select } from "./entity.js";
+import { active, follow, loadJobs } from "./jobs.js";
 import { listPane, loadEntities, loadSparks, renderList, selectFirst } from "./list.js";
-import { loadStatusPage, settingsPage, statusPage } from "./pages.js";
+import { loadSizes, loadStatusPage, settingsPage, statusPage } from "./pages.js";
 import { $, keepView, state } from "./state.js";
 import { closeMenu, icon, refill, run, toast } from "./ui.js";
 import { api, el } from "./util.js";
@@ -13,8 +14,9 @@ const PAGES = [["list", "format-list-bulleted", "Entitäten"], ["care", "databas
 export async function loadStatus() {
   try {
     state.status = await api("status");
-    if (state.status.job?.state === "running" && state.running?.state !== "running") {
-      state.running = state.status.job;
+    // Started by another page or by rule
+    if (state.status.active && !active().length) {
+      await loadJobs();
       follow();
     }
   } catch (error) {
@@ -24,13 +26,13 @@ export async function loadStatus() {
   if (state.page === "status") renderPage();
 }
 
-function renderNav() {
+export function renderNav() {
   const s = state.status;
   const problem = s && (s.failed || !s.configured || s.messages.some((m) => m.problem));
-  const held = s?.held ?? 0;
+  const held = s?.held ?? 0, jobs = active().length;
   $("tabs").replaceChildren(...PAGES.map(([key, name, text]) => {
-    const badge = key === "status" && problem ? ["!", "Es gibt ein Problem"] : key === "care" && held ? [held, `${held} zurückgehalten`] : null;
-    return el("button", { type: "button", "data-page": key, "aria-current": state.page === key ? "page" : null, onclick: run(() => go(key)) }, icon(name), el("span", {}, text), badge ? el("em", { title: badge[1] }, badge[0]) : null);
+    const badge = key === "status" && problem ? ["!", "Es gibt ein Problem"] : key !== "care" ? null : held ? [held, `${held} zurückgehalten`] : jobs ? [jobs, `${jobs === 1 ? "1 Auftrag läuft" : `${jobs} Aufträge laufen oder warten`}`, "busy"] : null;
+    return el("button", { type: "button", "data-page": key, "aria-current": state.page === key ? "page" : null, onclick: run(() => go(key)) }, icon(name), el("span", {}, text), badge ? el("em", { title: badge[1], class: badge[2] }, badge[0]) : null);
   }));
 }
 
@@ -153,6 +155,8 @@ setInterval(async () => {
   if (state.status.failed) return;
   try {
     if (state.page === "status" && round % 12 === 0) await loadStatusPage();
+    if (state.page === "status" && state.sizes?.running) await loadSizes();
+    if (state.page === "care" && !active().length) await loadJobs();
     if (state.page !== "list") return;
     if (round % 2 === 0) await loadEntities();
     if (round % 24 === 0) await loadSparks();

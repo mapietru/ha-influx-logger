@@ -48,9 +48,15 @@ export function listPane() {
   ];
 }
 
-function grouped(entities) {
+// Copies are no entities, they have a group of their own in front
+function grouped(all) {
+  const copies = all.filter((e) => e.copy).sort(byName);
+  return [...(copies.length ? [["Kopien", copies]] : []), ...byGroup(all.filter((e) => !e.copy))];
+}
+
+function byGroup(entities) {
   const key = state.view.group;
-  if (!key) return [["", [...entities].sort(byName)]];
+  if (!key) return entities.length ? [["", [...entities].sort(byName)]] : [];
   const title = {
     area: (e) => (e.area ? [e.area, e.floor].filter(Boolean).join(", ") : "Ohne Raum"),
     floor: (e) => e.floor || "Ohne Etage",
@@ -71,7 +77,7 @@ export function renderList() {
   if (!rows) return;
   const { view } = state;
   const words = state.query.toLowerCase().split(/\s+/).filter(Boolean);
-  const passes = { all: () => true, on: (e) => e.on };
+  const passes = { all: () => true, on: (e) => e.on || e.copy };
   const count = (key) => state.entities.filter(passes[key]).length;
   const found = state.entities.filter((e) => passes[state.filter](e) && words.every((w) => `${e.name} ${place(e)} ${e.id}`.toLowerCase().includes(w)));
   const groups = grouped(found);
@@ -90,7 +96,7 @@ export function renderList() {
   for (const [i, [title, entities]] of groups.entries()) {
     const key = titles[i], isClosed = closed.has(key);
     if (title) {
-      const on = entities.filter((e) => e.on).length;
+      const on = entities.filter((e) => e.on || e.copy).length;
       nodes.push(cached(`group ${key}`, [entities.length, on, isClosed], () => el("button", {
         class: "group", type: "button", "aria-expanded": String(!isClosed),
         onclick: () => saveView({ collapsed: isClosed ? view.collapsed.filter((x) => x !== key) : [...view.collapsed, key] }),
@@ -145,10 +151,10 @@ function entityRow(entity) {
   const selected = entity.id === state.selected, points = entity.on ? state.sparks[entity.id] : null;
   const sub = state.view.group === "area" ? entity.id : [entity.area, entity.id].filter(Boolean).join(" · ");
   return cached(entity.id, [entity, selected, points, sub], () => el("div", { class: `ent ${selected ? "cur" : ""}` },
-    toggleSwitch(entity.on, `${entity.name} aufzeichnen`, () => toggle(entity)),
+    entity.copy ? el("span", { class: "nosw" }, icon("content-copy")) : toggleSwitch(entity.on, `${entity.name} aufzeichnen`, () => toggle(entity)),
     el("button", { type: "button", class: "eb", "data-id": entity.id, title: [entity.name, place(entity), entity.id].filter(Boolean).join("\n"), onclick: run(() => select(entity.id)) },
       el("span", { class: "tx" }, el("b", {}, entity.name), el("span", {}, entity.renamed ? el("em", {}, "umbenannt, ") : null, sub)),
-      el("span", { class: "v" }, el("span", { class: "cut" }, formatState(entity)), spark(points)))));
+      el("span", { class: "v" }, el("span", { class: "cut" }, entity.copy ? (entity.copy.done ? "" : "unvollständig") : formatState(entity)), spark(points)))));
 }
 
 export async function setAttribute(id, name, on) {

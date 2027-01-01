@@ -1,7 +1,8 @@
 // One entity: history, rules, attributes and the jobs for its values
 
 import { chart } from "./chart.js";
-import { condenseText, openJob, undo } from "./care.js";
+import { condenseText, openJob } from "./care.js";
+import { openEntity, undo } from "./jobs.js";
 import { attributeText, loadEntities, neighbour, place, renderList, setAttribute, toggle } from "./list.js";
 import { groupedRows, ruleRows, STORE, summary } from "./rules.js";
 import { $, state } from "./state.js";
@@ -190,6 +191,14 @@ export function renderEntity() {
     return;
   }
   const now = el("div", { class: "now" }, el("b", {}, formatState(d)), d.reported ? el("span", {}, formatTime(Date.parse(d.reported)).slice(0, 16)) : null);
+  if (d.copy) {
+    refill($("main"),
+      headline(d.name, d.id, { back: close }),
+      d.copy.done ? null : note("Diese Kopie ist nicht vollständig. Entweder wird gerade noch kopiert, oder die App wurde dabei beendet. Dann bitte löschen und neu kopieren."),
+      el("div", { class: "cols" }, el("div", {}, historyPart(d)), el("div", { class: "inspector" }, copyPart(d), carePart(d))));
+    state.drawMarks?.();
+    return;
+  }
   refill($("main"),
     headline(d.name, [place(d), d.id].filter(Boolean).join(", "), { back: close, right: [now, toggleSwitch(d.on, "Aufzeichnen", () => toggle(d))] }),
     d.renamed_from ? note(`In Home Assistant umbenannt, bisher ${d.renamed_from}. Es geht unter dem alten Namen weiter, bis du etwas anderes wählst.`,
@@ -199,6 +208,17 @@ export function renderEntity() {
       el("div", {}, historyPart(d)),
       el("div", { class: "inspector" }, rulesPart(d), d.rules.store === "time" ? datesPart(d) : d.mappable && (d.rules.store ?? "auto") !== "text" ? numbersEditor(d) : null, attributesPart(d), carePart(d))));
   state.drawMarks?.();
+}
+
+function copyPart(d) {
+  const { of, source, at } = d.copy, known = state.entities.some((e) => e.id === of);
+  return block("Kopie",
+    row("Original", source, null, known ? { go: () => openEntity(of) } : {}),
+    row("Kopiert am", "", value(formatTime(at * 1000).slice(0, 16))),
+    el("p", { class: "hint" }, "Hier wird nichts Neues geschrieben. Was du mit der Kopie machst, ändert das Original nicht."),
+    el("div", { class: "foot" },
+      button("Mit Original vergleichen", () => { state.compare = {}; return setCompare({ source: "own", other: "", database: "", measurement: source }); }, "", { disabled: !measured(d) }),
+      button("Kopie löschen", () => openJob("drop", { names: [d.id] }))));
 }
 
 async function rename(id, keep) {
@@ -353,10 +373,11 @@ function carePart(d) {
     !number && (d.mappable || d.date) ? row("Zahlen zu Texten", "Für alle gespeicherten Werte", null, { icon: "tune", go: () => openJob("map", { entity: d.id }) }) : null,
     number ? row("Ausreißer suchen", "Unmögliche Werte finden", null, { icon: "chart-scatter-plot", go: () => openJob("outliers", { entity: d.id }) }) : null,
     row("Zeitraum ändern", "Löschen, setzen oder umrechnen", null, { icon: "pencil-outline", go: () => openJob("change", { entity: d.id, from: state.from, to: state.to, field: state.field }) }),
-    row("Messreihe löschen", "Alle Werte und den Namen", null, { icon: "delete-outline", go: () => openJob("drop", { names: [d.measurement] }) }),
+    row("Messreihe kopieren", "Zum gefahrlosen Ausprobieren", null, { icon: "content-copy", go: () => openJob("copy", { measurement: d.measurement }) }),
+    d.copy ? null : row("Messreihe löschen", "Alle Werte und den Namen", null, { icon: "delete-outline", go: () => openJob("drop", { names: [d.measurement] }) }),
     state.values?.journal?.length ? [el("h3", {}, "Letzte Eingriffe"), state.values.journal.slice(0, 5).map((entry) => journalRow(entry))] : null,
-    el("div", { class: "foot" }, button("Details in Home Assistant", () => moreInfo(d.id)), button("Verlauf in Home Assistant", () => navigate(`/history?entity_id=${encoded(d.id)}`))),
-    state.status?.slug ? el("p", { class: "hint wrap" }, `Direktlink für Dashboards: /app/${state.status.slug}/${d.id}`) : null);
+    d.copy ? null : el("div", { class: "foot" }, button("Details in Home Assistant", () => moreInfo(d.id)), button("Verlauf in Home Assistant", () => navigate(`/history?entity_id=${encoded(d.id)}`))),
+    state.status?.slug && !d.copy ? el("p", { class: "hint wrap" }, `Direktlink für Dashboards: /app/${state.status.slug}/${d.id}`) : null);
 }
 
 const ACTIONS = { delete: "gelöscht", correct: "korrigiert", numbers: "mit neuer Zahl", map: "mit neuer Zahl", import: "übernommen", condense: "verdichtet", outliers: "Ausreißer entfernt", change: "geändert", drop: "gelöscht, ganze Messreihe" };
@@ -425,7 +446,7 @@ function historyPart(d) {
     v.points.map((point) => valueRow(d, point)),
     v.listed > v.points.length ? el("div", { class: "foot" }, el("span", { class: "mut" }, `Die neuesten ${formatNumber(v.points.length)} von ${formatNumber(v.listed)}`),
       state.limit < 2000 ? button(`${more} weitere`, async () => { state.limit += 200; await loadValues(); }) : null) : null,
-    v.points.length ? null : el("p", { class: "none" }, state.mark ? "Im markierten Bereich gibt es keine Werte." : d.on ? "In diesem Zeitraum gibt es keine Werte." : "Keine Werte. Aufgezeichnet wird, sobald du die Entität einschaltest."));
+    v.points.length ? null : el("p", { class: "none" }, state.mark ? "Im markierten Bereich gibt es keine Werte." : d.on || d.copy ? "In diesem Zeitraum gibt es keine Werte." : "Keine Werte. Aufgezeichnet wird, sobald du die Entität einschaltest."));
 }
 
 // --- second curve -------------------------------------------------------------
@@ -482,7 +503,7 @@ function comparePart(d) {
   const names = (list) => (list ?? []).map((name) => [name, name]);
   const what = segments([["entity", "Entität"], ["own", "Messreihe"], ["db", "Datenbank"]], c.source, (source) => setCompare({ source, other: "", measurement: "", database: "" }), "Womit vergleichen");
   const choose = c.source === "entity"
-    ? picker(state.entities.filter((e) => e.on && e.id !== d.id).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name, e.id]), c.other, (other) => setCompare({ other }), { id: "compare-other", label: "Zweite Entität", empty: "Entität wählen" })
+    ? picker(state.entities.filter((e) => (e.on || e.copy) && e.id !== d.id).map((e) => [e.id, e.area ? `${e.name}, ${e.area}` : e.name, e.id]), c.other, (other) => setCompare({ other }), { id: "compare-other", label: "Zweite Entität", empty: "Entität wählen" })
     : [c.source === "db" ? picker(names(c.databases), c.database, (database) => setCompare({ database, measurement: "" }), { id: "compare-database", label: "Datenbank", empty: "Datenbank wählen" }) : null,
       c.source === "own" || c.database ? picker(names(c.names), c.measurement, (measurement) => setCompare({ measurement }), { id: "compare-measurement", label: "Messreihe", empty: "Messreihe wählen", free: true }) : null];
   const fact = (text, x) => el("span", {}, `${text} `, el("b", {}, x));

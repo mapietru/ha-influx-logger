@@ -6,8 +6,8 @@ Laufzeit in der App eingestellt, Home Assistant muss dafür nie neu starten.
 | Bereich | Inhalt |
 | --- | --- |
 | **Entitäten** | Was wird aufgezeichnet, Verlauf und Regeln je Entität |
-| **Datenpflege** | Aufträge, die gespeicherte Werte ändern, zurückgehaltene Werte und Protokoll |
-| **Status** | Meldungen, Datenbank, wer am meisten schreibt |
+| **Datenpflege** | Aufträge, die gespeicherte Werte ändern, Warteschlange, zurückgehaltene Werte und Protokoll |
+| **Status** | Meldungen, Datenbank, wer am meisten schreibt, größte Messreihen |
 | **Vorgaben** | Zugang zur Datenbank, Regeln für alle Entitäten, Label |
 
 **Grundregel:** Regeln gelten für neue Werte. Gespeicherte Werte ändern sich nur durch einen
@@ -161,7 +161,7 @@ Wunsch in **Daten übernehmen** ein. Der Vergleich ändert keine Werte.
 
 Jeder Auftrag läuft gleich ab: auswählen, **Vorschau** ansehen, bestätigen. Vorher ändert sich
 nichts. Während er läuft, zeichnet die App normal weiter auf. **Abbrechen** stellt alles wieder
-her. Es läuft immer nur ein Auftrag.
+her.
 
 | Auftrag | Zweck |
 | --- | --- |
@@ -170,12 +170,25 @@ her. Es läuft immer nur ein Auftrag.
 | Zahlen zu Texten | Allen gespeicherten Texten einer Reihe eine Zahl geben, auch einem Datum |
 | Ausreißer suchen | Unmögliche Werte finden und entfernen: zu klein, zu groß, kurze Sprünge, gefallene Zähler |
 | Zeitraum ändern | Alle Werte einer Zeit löschen, auf einen Wert setzen oder umrechnen |
+| Messreihe kopieren | Zum gefahrlosen Ausprobieren, das Original bleibt |
 | Messreihen löschen | Komplett aus der Datenbank entfernen, auch solche, die nicht mehr aufgezeichnet werden |
 
 Das **Protokoll** zeigt jeden Eingriff und nimmt ihn auf Wunsch zurück. Die Sicherungen liegen
 30 Tage im Datenordner der App, aber nicht in Backups von Home Assistant. Ist der Platz knapp, beginnt der Auftrag nicht oder bricht ab und
 stellt alles wieder her. Beim Löschen von Messreihen lässt sich die Sicherung abwählen, dann gibt
 es kein Zurück.
+
+### Aufgaben
+
+Aufträge laufen nacheinander. Läuft schon einer, stellt sich der nächste an. **Aufgaben** ganz oben
+in der Datenpflege zeigt, was läuft, was wartet und was die letzten Aufträge ergeben haben, auch
+das nächtliche Verdichten.
+
+- **Streichen** nimmt einen wartenden Auftrag heraus, **Abbrechen** beendet den laufenden.
+- Jeder Auftrag schaut beim Start noch einmal nach, was dann in der Datenbank steht. Schlägt einer
+  fehl, laufen die anderen weiter.
+- Wird die App beendet, starten wartende Aufträge danach nicht von selbst. Sie stehen als nicht
+  erledigt in der Liste.
 
 ### Daten übernehmen
 
@@ -192,7 +205,7 @@ es kein Zurück.
 ### Alte Werte verdichten
 
 **Mittelwert:** zum Beispiel Werte, die älter als ein Jahr sind, auf 5 Minuten zusammenfassen.
-Oder ein Sensor sendet viel zu oft, dann ab einem Tag auf 15 Sekunden bis eine Stunde.
+Oder ein Sensor sendet viel zu oft, dann ab einem Tag auf 5 Sekunden bis eine Stunde.
 
 - Aus Messwerten wird der nach Dauer gewichtete Mittelwert. Kleinster und größter Wert bleiben als
   `logger_min` und `logger_max` am selben Punkt erhalten. Zähler behalten ihren letzten Stand.
@@ -217,6 +230,19 @@ Der höchste Wert je Tag, auch über verdichtete Zeiten hinweg, zum Beispiel in 
 SELECT max("value"), max("logger_max") FROM "sensor.beispiel" WHERE $timeFilter GROUP BY time(1d)
 ```
 
+### Messreihe kopieren
+
+Kopiert eine Messreihe mit allen Feldern und Tags unter einem neuen Namen in dieselbe Datenbank,
+ganz oder nur die letzten Tage. Ein typischer Test:
+
+1. Messreihe kopieren.
+2. Die Kopie verdichten, umrechnen oder von Ausreißern befreien.
+3. Auf der Seite der Kopie **Mit Original vergleichen**.
+4. Passt es, denselben Auftrag mit dem Original starten. **Kopie löschen** räumt auf.
+
+Kopien stehen unter **Entitäten** in einer eigenen Gruppe. In sie wird nichts Neues geschrieben, und
+Regeln haben sie keine. Sie brauchen in InfluxDB so viel Platz wie das Original.
+
 ### Messreihen löschen
 
 Hier stehen auch Reihen, die nicht aufgezeichnet werden. Reihen anderer Programme lassen sich mit
@@ -229,6 +255,13 @@ Hier stehen auch Reihen, die nicht aufgezeichnet werden. Reihen anderer Programm
 passenden Stelle. Es folgen Größe, Zuwachs und Aufbewahrung der Datenbank und die Entitäten, die
 am meisten schreiben. Löscht InfluxDB alte Werte von selbst, steht das dort in Rot. Der Zuwachs
 braucht ein paar Tage, weil die App die Größe einmal am Tag notiert.
+
+**Größte Messreihen** zeigt, wer am meisten Platz belegt, mit einem direkten Weg zum Verdichten oder
+Löschen. InfluxDB 1.x nennt nur die Größe der ganzen Datenbank. Die App zählt deshalb die Werte
+jeder Messreihe und verteilt die Größe danach. Das ist eine Schätzung, die Reihenfolge stimmt aber
+in der Regel. Gezählt wird im Hintergrund, wenn du die Seite öffnest und die letzte Zählung älter
+als ein Tag ist. Frei wird der Platz erst, wenn InfluxDB seine Dateien neu ordnet, das kann Stunden
+dauern.
 
 **Melden, wenn nichts kommt** meldet eine Entität, die länger als eingestellt nichts mehr
 geschickt hat. Am besten nur bei Entitäten einschalten, die regelmäßig senden.

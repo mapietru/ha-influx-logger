@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 import contextlib
 from copy import deepcopy
 from dataclasses import replace
@@ -56,6 +56,7 @@ from .rules import (
     unix_time,
 )
 from .settings import InvalidSettings, Settings, clean_numbers, clean_rules
+from .sizes import Sizes
 from .stats import Stats
 from .writer import Writer
 
@@ -174,6 +175,9 @@ class Service:
         self.care = Care(self, data)
         self.held = Held(data / "held.json")
         self.stats = Stats(data / "stats.json")
+        self.sizes = Sizes(data / "sizes.json")
+        # Work that nobody has ordered: {key: text}
+        self._background: dict[int, str] = {}
         self._sparks: tuple[float, dict[str, Any]] = (0.0, {})
         self._size_at = 0.0
         # Entities that sent nothing for longer than allowed: {id: seconds}
@@ -250,6 +254,25 @@ class Service:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    @contextlib.contextmanager
+    def _shown(self, text: str) -> Iterator[None]:
+        """Mention some work in the list of jobs."""
+        key = time.monotonic_ns()
+        self._background[key] = text
+        try:
+            yield
+        finally:
+            del self._background[key]
+
+    def background(self) -> list[str]:
+        """What is going on apart from the jobs."""
+        found = list(self._background.values())
+        if self.sizes.running:
+            found.append(
+                f"Werte je Messreihe zählen, {self.sizes.done} von {self.sizes.total}"
+            )
+        return found
 
     async def _guard(self, job: Any) -> None:
         """Keep a job alive, an unexpected error must not stop the recording."""
@@ -538,6 +561,9 @@ class Service:
         if not on:
             self.loggers.pop(entity_id, None)
             return
+        # Home Assistant now has an entity with the name of a copy
+        record.pop("copy", None)
+        record.pop("like", None)
         record["since"] = time.time() if recent else 0
         logger = self.loggers[entity_id] = self._new_logger(entity_id)
         if state := self.states.get(entity_id):
@@ -588,7 +614,19 @@ class Service:
                 for entity_id in before:
                     self._write_present(entity_id, 0, set())
             return
-        await asyncio.sleep(max(0, GAP_DELAY - (time.time_ns() - until) / SECOND))
+        with self._shown("Lücke aus dem HA-Verlauf schließen"):
+            await asyncio.sleep(max(0, GAP_DELAY - (time.time_ns() - until) / SECOND))
+            await self._close_gap(before, present, until, first, anchors)
+
+    async def _close_gap(
+        self,
+        before: dict[str, EntityLogger],
+        present: dict[str, int],
+        until: int,
+        first: bool,
+        anchors: dict[str, int],
+    ) -> None:
+        known = [ts for ts in anchors.values() if ts]
         seen = self._last_seen(max(known)) if first else max(known)
         start = max(seen - 60 * SECOND, until - GAP_LIMIT_NS)
         start_iso = datetime.fromtimestamp(start / SECOND, UTC).isoformat()
@@ -642,6 +680,12 @@ class Service:
         filled, so nothing that exists is touched.
         """
         self.require_known(entity_id)
+        if not write:
+            return await self._adopt(entity_id, write)
+        with self._shown(f"HA-Verlauf von {self.name(entity_id)} übernehmen"):
+            return await self._adopt(entity_id, write)
+
+    async def _adopt(self, entity_id: str, write: bool) -> dict[str, Any]:
         record = self.settings.entities.get(entity_id, {})
         nothing = {"count": 0, "start": None, "end": None}
         if not record.get("on"):
@@ -824,9 +868,11 @@ class Service:
         )
         self._problem_sent = (time.time(), content)
 
-    def _name(self, entity_id: str) -> str:
-        attributes = self.states.get(entity_id, {}).get("attributes", {})
-        return str(attributes.get("friendly_name") or entity_id)
+    def name(self, entity_id: str) -> str:
+        """Readable name, a copy has the one of its original."""
+        attributes = self.state_of(entity_id).get("attributes", {})
+        name = str(attributes.get("friendly_name") or self.origin(entity_id))
+        return f"{name}, Kopie" if self.is_copy(entity_id) else name
 
     def messages(self) -> list[dict[str, Any]]:
         """Everything the user should know, problems first."""
@@ -890,7 +936,7 @@ class Service:
         for entity_id, seconds in sorted(self._silent.items()):
             add(
                 "silent",
-                f"{self._name(entity_id)} meldet sich nicht",
+                f"{self.name(entity_id)} meldet sich nicht",
                 f"Seit {seconds / 3600:.0f} Stunden kam kein Wert.",
                 True,
                 entity_id,
@@ -921,7 +967,7 @@ class Service:
         for entity_id in sorted(gone)[:10]:
             add(
                 "unavailable",
-                f"{self._name(entity_id)} ist nicht verfügbar",
+                f"{self.name(entity_id)} ist nicht verfügbar",
                 "Gibt es in Home Assistant nicht mehr."
                 if entity_id not in self.states
                 else "Seit mehr als einem Tag.",
@@ -1002,6 +1048,8 @@ class Service:
             "messages": self.messages(),
             "held": len(self.held.items),
             "job": self.care.status(),
+            # Working and waiting jobs
+            "active": len(self.care.queue.requests()),
             "label_lost": self.settings.label if self._label_lost else None,
             "rejections": [
                 {"measurement": name, "at": at, "text": reason}
@@ -1027,7 +1075,7 @@ class Service:
             "hours": self.stats.hours(),
             "yesterday": yesterday,
             "writers": [
-                {"id": key, "name": self._name(key), "count": count}
+                {"id": key, "name": self.name(key), "count": count}
                 for key, count in writers[:10]
             ],
             **self.stats.sizes(),
@@ -1046,7 +1094,63 @@ class Service:
             self._facts = (time.time(), facts)
         return facts
 
+    async def largest(self, recount: bool = False) -> dict[str, Any]:
+        """Measurements by size. Counts them in the background if necessary."""
+        sizes = self.sizes
+        if (
+            self.writer.connected
+            and not sizes.running
+            and not self.care.running
+            and (recount or sizes.outdated(self.influx))
+        ):
+            self.spawn(sizes.count(self.influx, everything=recount))
+            await asyncio.sleep(0)
+        size = await self.influx.disk_size()
+        writers = {x.measurement: key for key, x in self.loggers.items()}
+        copies = self.care.copies.visible()
+        return {
+            "at": sizes.at,
+            "running": sizes.running,
+            "done": sizes.done,
+            "total": sizes.total,
+            "error": sizes.error,
+            "items": [
+                item
+                | {
+                    "entity": (key := writers.get(item["name"])),
+                    "title": self.name(key or item["name"]),
+                    "number": self.care.is_number(key or item["name"]),
+                    "copy": item["name"] in copies,
+                    "keep": item["name"] in self.settings.keep,
+                }
+                for item in sizes.list(self.influx, size)
+            ],
+        }
+
     # --- requests of the UI -----------------------------------------------
+
+    def _copy(self, entity_id: str) -> dict[str, Any] | None:
+        record = self.settings.entities.get(entity_id, {})
+        return record if record.get("copy") else None
+
+    def is_copy(self, entity_id: str) -> bool:
+        """Is it a copied measurement and no entity?"""
+        return self._copy(entity_id) is not None
+
+    def origin(self, entity_id: str) -> str:
+        """The entity itself, or the one a copy was made of."""
+        record = self._copy(entity_id)
+        return record["copy"]["of"] if record else entity_id
+
+    def state_of(self, entity_id: str) -> dict[str, Any]:
+        """Present state, for a copy the one of its original when it was made."""
+        if record := self._copy(entity_id):
+            return record.get("like", {})
+        return self.states.get(entity_id, {})
+
+    def registered(self, entity_id: str) -> bool:
+        """Does Home Assistant know this entity, also without a state?"""
+        return entity_id in self._registry
 
     def require_known(self, entity_id: str) -> None:
         """Refuse an id that never existed."""
@@ -1059,6 +1163,8 @@ class Service:
 
     def _attributes(self, entity_id: str) -> list[dict[str, Any]]:
         """All attributes of an entity, common ones are marked."""
+        if self.is_copy(entity_id):
+            return []
         attributes = self.states.get(entity_id, {}).get("attributes", {})
         chosen = self.settings.rules(entity_id).attributes
         platform = self._registry.get(entity_id, {}).get("platform")
@@ -1083,6 +1189,7 @@ class Service:
     def set_attribute(self, entity_id: str, name: str, on: bool) -> None:
         """Record an attribute or not, the other options stay."""
         self.require_known(entity_id)
+        self._refuse_copy(entity_id)
         chosen = [a["name"] for a in self._attributes(entity_id) if a["on"]]
         chosen = [x for x in chosen if x != name] + ([name] if on else [])
         self.settings.entity(entity_id).setdefault("rules", {})["attributes"] = chosen
@@ -1097,6 +1204,9 @@ class Service:
         }
         limit = time.time() - RECENT_SECONDS
         for entity_id in known:
+            if self.is_copy(entity_id):
+                # Home Assistant got an entity of this name later
+                continue
             state = self.states.get(entity_id, {})
             attributes = state.get("attributes", {})
             record = self.settings.entities.get(entity_id, {})
@@ -1124,14 +1234,37 @@ class Service:
                     else 0,
                 }
             )
+        result += [self._copy_row(key) for key in self.care.copies.visible()]
         result.sort(key=lambda e: (e["name"].casefold(), e["id"]))
         return result
+
+    def _copy_row(self, name: str) -> dict[str, Any]:
+        """A copy in the list of entities."""
+        state = self.state_of(name)
+        attributes = state.get("attributes", {})
+        return {
+            "extra": 0,
+            "attributes": [],
+            "id": name,
+            "name": self.name(name),
+            # The number only tells what kind of values there are
+            "state": state.get("state", ""),
+            "unit": attributes.get("unit_of_measurement"),
+            "device_class": attributes.get("device_class"),
+            "on": False,
+            "renamed": False,
+            "own": [],
+            **self._place(name),
+            "recent": 0,
+            "copy": self.settings.entities[name]["copy"],
+        }
 
     def entity(self, entity_id: str) -> dict[str, Any]:
         """Details of one entity."""
         self.require_known(entity_id)
         record = self.settings.entities.get(entity_id, {})
-        attributes = self.states.get(entity_id, {}).get("attributes", {})
+        state = self.state_of(entity_id) or None
+        attributes = state.get("attributes", {}) if state else {}
         logger = self.loggers.get(entity_id)
         # On a copy, looking at an entity must not assign any numbers
         copy = deepcopy(record)
@@ -1141,10 +1274,11 @@ class Service:
             self.settings.rules(entity_id),
             StateNumbers(copy),
         )
-        state = self.states.get(entity_id)
-        written = preview.preview(self._sample(state)) if state else {}
+        written = {}
+        if state and not record.get("copy"):
+            written = preview.preview(self._sample(state))
         numbers = StateNumbers(copy).everything
-        domain = entity_id.partition(".")[0]
+        domain = self.origin(entity_id).partition(".")[0]
         kind = (
             entity_kind(state["state"], domain, attributes)
             if state and state["state"] not in NO_VALUE_STATES
@@ -1152,7 +1286,8 @@ class Service:
         )
         return {
             "id": entity_id,
-            "name": str(attributes.get("friendly_name") or entity_id),
+            "name": self.name(entity_id),
+            "copy": record.get("copy"),
             **self._place(entity_id),
             "state": state["state"] if state else "unavailable",
             "unit": attributes.get("unit_of_measurement"),
@@ -1183,9 +1318,14 @@ class Service:
             else None,
         }
 
+    def _refuse_copy(self, entity_id: str) -> None:
+        if self.is_copy(entity_id):
+            raise NotPossible("Eine Kopie wird nicht aufgezeichnet.")
+
     async def set_enabled(self, entity_id: str, on: bool) -> None:
         """Switch in the app: sets or removes the label in HA."""
         self.require_known(entity_id)
+        self._refuse_copy(entity_id)
         async with self._label_lock:
             if entity_id not in self._registry:
                 # Entities without unique id can't have a label
@@ -1240,6 +1380,7 @@ class Service:
     def update_entity(self, entity_id: str, data: dict[str, Any]) -> None:
         """Store the options of an entity, valid immediately."""
         self.require_known(entity_id)
+        self._refuse_copy(entity_id)
         rules = clean_rules(data.get("rules", {}))
         rules.pop("store_switch", None)
         numbers = clean_numbers(data["numbers"]) if "numbers" in data else None
@@ -1251,6 +1392,8 @@ class Service:
                 raise InvalidSettings(
                     f"Unter diesem Namen wird schon {other.entity_id} aufgezeichnet."
                 )
+        if name != entity_id and self.is_copy(name):
+            raise InvalidSettings("Unter diesem Namen liegt eine Kopie.")
         record = self.settings.entity(entity_id)
         record["rules"] = rules
         if numbers is not None:
@@ -1741,7 +1884,9 @@ class Service:
                 "new": new,
             }
             for entity_id, record in sorted(self.settings.entities.items())
-            if record.get("numbers") and (new := self._proposed(entity_id))
+            if record.get("numbers")
+            and not record.get("copy")
+            and (new := self._proposed(entity_id))
         ]
 
     async def adopt_proposals(

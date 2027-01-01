@@ -355,6 +355,8 @@ async def test_condense_by_rule(app, ha, influx):
         for i in range(4 * 1440)
     ]
     await write(influx, lines)
+    # The present value of the sensor has to be stored before counting
+    await asyncio.sleep(1.5)
     request = {"entity": entity_id, "days": 5, "seconds": 900}
     await job(app, "condense", **request, rule=True)
     assert entity_id in [r["id"] for r in await app.get("condense")]
@@ -408,7 +410,7 @@ async def test_job_survives_an_outage_and_a_cancel(app, ha, influx):
     await app.request("POST", "job", request)
     await asyncio.sleep(1)
     error = await app.request("POST", "job", request, 400)
-    assert "läuft noch" in error["error"]
+    assert "läuft oder wartet schon" in error["error"]
     busy = {"from": 0, "to": 1}
     error = await app.request("POST", f"entities/{entity_id}/delete", busy, 400)
     assert "Gerade läuft" in error["error"]
