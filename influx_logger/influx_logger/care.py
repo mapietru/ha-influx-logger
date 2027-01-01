@@ -986,11 +986,15 @@ class Care:
         if known is None:
             raise SourceError("In der Quelle gibt es keine Werte.")
         # The state of HA is valid until now, another database may have ended
-        last = time.time_ns() if kind == "history" else known[1]
-        start, end = max(known[0], extent[0]), min(last, extent[1])
+        last = time.time_ns() if kind == "history" else known[1] + TOLERANCE_NS
+        # The times of both can differ by a microsecond, also at the first and last one
+        start = max(known[0] - TOLERANCE_NS, extent[0])
+        end = min(last, extent[1])
         # The row that was valid at the first point is older than it
         begin = await source.before(start)
-        filler = Filler(source.rows([(begin, end)]), field_names(attributes), types)
+        filler = Filler(
+            source.rows([(begin, end + TOLERANCE_NS)]), field_names(attributes), types
+        )
         note = "alle Attribute" if attributes == "all" else ", ".join(attributes)
         return _Filling(filler, name, names, start, end, note)
 

@@ -4,6 +4,7 @@ import asyncio
 import time
 
 from conftest import wait_for
+import pytest
 from test_live_care import (
     DAY,
     HOUR,
@@ -123,6 +124,27 @@ async def test_attributes_from_another_database(app, ha, influx):
             assert fields["mode_str"] == f"m{hour % 7}"
     await job(app, "undo", id=done["entry"])
     assert await rows(influx, entity_id) == before
+
+
+@pytest.mark.parametrize("shift", [-1000, 0, 1000])
+async def test_times_differ_by_a_microsecond(app, ha, influx, shift):
+    """Each point gets its own attribute, also the first and the last one."""
+    entity_id = await sensor(app, ha, f"fill_shift_{shift + 1000}")
+    start = NOW - DAY * SECOND
+    for database, move, field in ((None, 0, "value"), (OTHER, shift, "value=0,level")):
+        lines = [
+            f"{tags(entity_id)} {field}={i} {start + i * SECOND + move}"
+            for i in range(1, 4)
+        ]
+        await write(influx, lines, *([database] if database else []))
+    await record(app, entity_id, "level")
+    request = {
+        "entity": entity_id, "source": "influx", "mode": "fields",
+        "measurement": entity_id, "connection": {"database": OTHER},
+    }  # fmt: skip
+    await job(app, "import", **request)
+    found = [dict(x[2]) for x in await rows(influx, entity_id) if x[0] < NOW]
+    assert found == [{"value": i, "level": i} for i in range(1, 4)]
 
 
 async def test_fill_is_undone_when_cancelled(app, ha, influx):
