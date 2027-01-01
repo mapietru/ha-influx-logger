@@ -185,7 +185,8 @@ async def test_list(page, app, data):
     await expect(page.locator(".group").first).to_have_attribute("aria-expanded", "false")
     await page.click("#fold button")
     await page.select_option("#group", "")
-    await expect(page.locator(".group")).to_have_count(0)
+    # Only copies, left by other tests, always stay a group
+    await expect(page.locator(".group:not(:has-text('Kopien'))")).to_have_count(0)
     # Switching on opens the entity
     await page.click("#filters button:text-is('Alle')")
     await page.fill("#search", "zweiter")
@@ -817,6 +818,9 @@ async def job_row(page, title):
 
 async def test_queue(page, app, ha, influx):
     """Two jobs, the second one waits, is struck out, and the list tells it all."""
+    # Held values, left by other tests, go first on the badge
+    ids = [held["id"] for held in await app.get("held")]
+    await app.request("POST", "held", {"ids": ids, "write": False})
     names = {}
     for key, days in (("lang", 40), ("kurz", 3)):
         entity_id = f"sensor.ui_queue_{key}_{page.device}"
