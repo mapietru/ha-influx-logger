@@ -182,6 +182,9 @@ async def test_import_into_gaps(app, ha, influx):
         "entity": entity_id, "source": "influx", "measurement": "x",
         "connection": {"database": OTHER},
     }  # fmt: skip
+    # The present value is stored too, the last gap is longer than the source
+    await asyncio.sleep(2)
+    assert (await influx.values(entity_id))[-1] == 20
     assert (await preview(app, "import", **request))["count"] == 48
     request["mode"] = "gaps"
     assert (await preview(app, "import", **request))["count"] == 48 + 8 + 100
@@ -321,6 +324,8 @@ async def test_condense(app, ha, influx):
     assert (plan["before"], plan["after"]) == (21 * 1440, 21 * 288)
     assert plan["example"] == entity_id
     assert [len(chart["points"]) > 20 for chart in plan["charts"]] == [True, True]
+    # Six hours, also if the last quarter of the day has just begun
+    assert plan["to"] - plan["from"] >= 5.5 * 3_600_000
     assert await rows(influx, entity_id) == before
 
     done = await job(app, "condense", **request)

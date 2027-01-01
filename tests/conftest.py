@@ -264,14 +264,15 @@ class App:
         } | changes
 
 
-@pytest.fixture(autouse=True)
-def full_hour(request):
+@pytest_asyncio.fixture(autouse=True)
+async def full_hour(request):
     """NOW of the live tests is the full hour, also if the run began in an earlier one."""
     if "app" not in request.fixturenames:
         return
     left = 3600 - time.time() % 3600
     if left < 45:
-        time.sleep(left + 1)
+        # The app talks through the cables of this process, they have to go on
+        await asyncio.sleep(left + 1)
     hour = 3600 * 10**9
     for name, module in list(sys.modules.items()):
         if name.startswith("test_") and hasattr(module, "NOW"):

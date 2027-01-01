@@ -711,6 +711,11 @@ class Care:
             begin = max(begin, hour + HOUR_NS)
         if last > extent[1]:
             result.append((max(first, extent[1] + 1), last))
+        elif begin <= last:
+            # The source ends before the next value of the target
+            following = await self._influx.neighbour(name, last + 1, before=False)
+            if following and following - begin >= GAP_HOURS * HOUR_NS:
+                result.append((begin, last))
         return result
 
     async def _plan_import(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1282,7 +1287,8 @@ class Care:
                 name, names[0], since, before - 1, length // SECOND
             )
             if busy is not None:
-                start = busy
+                # The newest slot has just begun, the chart should still be full
+                start = min(busy, start)
         start = start // slot * slot
         end = min(start + length, before)
         number = await self._influx.count(name, names, start, end - 1)

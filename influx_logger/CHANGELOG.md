@@ -14,6 +14,11 @@ Neu
   schreibt, und welche Regeln deshalb nicht wirken
 - Anleitung zum Umstieg von der InfluxDB-Integration
 
+Behoben
+
+- Daten übernehmen mit Lücken: Endete die Quelle mitten in einer Lücke, blieb diese leer
+- Vorschau beim Verdichten: Der erste Ausschnitt war je nach Uhrzeit viel kürzer als gewählt
+
 ## 0.6.1
 
 **Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
