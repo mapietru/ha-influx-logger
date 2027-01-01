@@ -822,14 +822,19 @@ async def test_queue(page, app, ha, influx):
     ids = [held["id"] for held in await app.get("held")]
     await app.request("POST", "held", {"ids": ids, "write": False})
     names = {}
-    for key, days in (("lang", 40), ("kurz", 3)):
+    for key, days in (("lang", 200), ("kurz", 3)):
         entity_id = f"sensor.ui_queue_{key}_{page.device}"
         name = names[key] = f"Schlange {key} {page.device}"
         await ha.state(entity_id, 1, friendly_name=name, unit_of_measurement="W")
         await app.enable(entity_id)
         start = NOW - (days + 2) * DAY * SECOND
-        await write(influx, [f"{tags(entity_id)} value={i % 97} {start + i * 15 * SECOND}"
-                             for i in range(days * 5760)])  # fmt: skip
+        lines = [
+            f"{tags(entity_id)} value={i % 97} {start + i * 15 * SECOND}"
+            for i in range(days * 5760)
+        ]
+        # In parts. The long job has to outlast all clicks, also on a fast machine.
+        for part in range(0, len(lines), 50_000):
+            await write(influx, lines[part : part + 50_000])
     await asyncio.sleep(1.5)
     await job(page, "Alte Werte verdichten")
     for key in ("lang", "kurz"):
@@ -860,12 +865,12 @@ async def test_queue(page, app, ha, influx):
     await page.click("#main .row:has-text('kurz') button:text-is('Streichen')")
     await expect(await job_row(page, names["kurz"])).to_contain_text("gestrichen")
     await expect(await job_row(page, names["lang"])).to_contain_text(
-        "wurden", timeout=30000
+        "wurden", timeout=90000
     )
     await expect(page.locator("#tabs em.busy")).to_have_count(0)
     await fits(page)
     await running.locator("button:text-is('Rückgängig')").click()
-    await expect(page.locator("#toast")).to_contain_text("zurückgenommen", timeout=30000)
+    await expect(page.locator("#toast")).to_contain_text("zurückgenommen", timeout=90000)
 
 
 async def test_copy(page, app, influx, data):
