@@ -268,7 +268,7 @@ async def test_import_from_csv(app, ha, influx):
 async def test_import_from_statistics(app, ha, influx):
     entity_id = await sensor(app, ha, "care_stats")
     meta = {
-        "has_mean": True, "has_sum": False, "name": None, "source": "recorder",
+        "has_sum": False, "name": None, "source": "recorder",
         "statistic_id": entity_id, "unit_of_measurement": "W",
         "mean_type": 1, "unit_class": "power",
     }  # fmt: skip
