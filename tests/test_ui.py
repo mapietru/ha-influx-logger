@@ -403,6 +403,107 @@ async def test_condense(page, app, influx, data):
     assert await app.get("condense") == []
 
 
+async def test_condense_shows_another_part(page, app, ha, influx):
+    """The chart starts at the peak, can be moved and keeps its place."""
+    entity_id = f"sensor.ui_view_{page.device}"
+    await ha.state(entity_id, 1, friendly_name=f"Ausschnitt {page.device}",
+                   unit_of_measurement="W", state_class="measurement")  # fmt: skip
+    await app.enable(entity_id)
+    start = NOW - 4 * DAY * SECOND
+    await write(influx, [
+        f"{tags(entity_id)} value={i % 50 if 20_000 < i < 20_300 else 0}"
+        f" {start + i * 5 * SECOND}" for i in range(40_000)
+    ])  # fmt: skip
+    await job(page, "Alte Werte verdichten")
+    await pick(page, "#job-entity", entity_id)
+    await pick(page, "#job-days", "1")
+    await pick(page, "#job-seconds", "10")
+    view = page.locator(".view")
+    chosen = view.locator("[aria-pressed=true]")
+    await expect(chosen).to_have_text("10 min")
+    # A number of the axis belongs to the peak
+    await expect(page.locator("#main .plot")).to_contain_text("40")
+    await expect(page.locator("#main path.area")).to_have_count(1)
+    await expect(page.locator("#main .legend")).to_contain_text("Min bis Max")
+    await fits(page)
+    peak = await page.input_value("#view-from")
+    for _ in range(5):
+        await page.click("#view-back")
+    await expect(page.locator("#main .plot")).not_to_contain_text("40")
+    moved = await page.input_value("#view-from")
+    assert moved < peak
+    # Another length of the slots shows the same part
+    await pick(page, "#job-seconds", "30")
+    await expect(page.locator("#jobbar")).to_contain_text("Aus 4")
+    await expect(page.locator("#main .stale")).to_have_count(0)
+    assert await page.input_value("#view-from") == moved
+    await view.locator("button:text-is('24 h')").click()
+    await expect(chosen).to_have_text("24 h")
+    await expect(page.locator("#main")).to_contain_text("aus 17.280 Werten")
+    if page.device == "pc":
+        # Dragging shows the marked part
+        box = await page.locator("#main .plot").bounding_box()
+        y = box["y"] + box["height"] / 2
+        await page.mouse.move(box["x"] + box["width"] * 0.25, y)
+        await page.mouse.down()
+        await page.mouse.move(box["x"] + box["width"] * 0.5, y, steps=5)
+        await page.mouse.up()
+        await expect(chosen).to_have_text("6 h")
+        await expect(page.locator("#main")).to_contain_text(
+            re.compile(r"aus 4\.[23]\d\d")
+        )
+    await page.fill("#view-from", peak)
+    await page.locator("#view-from").blur()
+    await expect(page.locator("#main .plot")).to_contain_text("40")
+    await fits(page)
+
+
+async def test_missing_attributes(page, app, ha, influx):
+    """Switching on an attribute offers the older values of it."""
+    entity_id = f"sensor.ui_fill_{page.device}"
+    name = f"Nachtrag {page.device}"
+    for value in (1, 2, 3):
+        await ha.state(entity_id, value, friendly_name=name, level=value * 10,
+                       unit_of_measurement="W", state_class="measurement")  # fmt: skip
+        if value == 1:
+            await app.enable(entity_id)
+        await asyncio.sleep(0.5)
+    # Home Assistant writes its history every 5 seconds
+    await asyncio.sleep(7)
+    await page.reload()
+    await entity(page, name)
+    # One value is older than the switching on, so there is no "nothing more"
+    await page.click("#main .row:has-text('HA-Verlauf übernehmen')")
+    await expect(page.locator("#main .note")).to_contain_text("kennt noch")
+    await expect(page.locator("#toast")).not_to_contain_text("keine weiteren")
+    await page.click("#main .attr button.switch[aria-label^=level]")
+    offer = page.locator("#main .note:has-text('fehlt level')")
+    await expect(offer).to_contain_text("Home Assistant kennt das Attribut noch")
+    await fits(page)
+    await offer.locator("button:text-is('Ansehen')").click()
+    await expect(page.locator("#main h1")).to_have_text("Daten übernehmen")
+    await expect(page.locator("#main .plot")).to_be_visible()
+    await expect(page.locator("#job-mode")).to_have_count(0)
+    await fits(page)
+    await confirm(page, "ergänzt")
+
+    def levels(found):
+        fields = [dict(x[2]) for x in found]
+        return {x["value"]: x.get("level") for x in fields}
+
+    assert levels(await rows(influx, entity_id)) == {1: 10, 2: 20, 3: 30}
+    await undo(page)
+    assert levels(await rows(influx, entity_id))[1] is None
+    # The same from another database has the form for it
+    await page.click("#main .seg button:text-is('Datenbank')")
+    await expect(page.locator("#job-mode")).to_have_attribute("data-value", "before")
+    await pick(page, "#job-mode", "fields")
+    await expect(page.locator("#job-factor")).to_have_count(0)
+    await page.click("#main .seg button:text-is('CSV')")
+    await expect(page.locator("#job-mode")).to_have_attribute("data-value", "before")
+    await expect(page.locator("#job-factor")).to_have_count(1)
+
+
 async def test_outliers(page, influx, data):
     before = await rows(influx, data)
     await job(page, "Ausreißer suchen")

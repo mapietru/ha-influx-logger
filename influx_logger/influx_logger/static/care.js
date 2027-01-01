@@ -7,7 +7,7 @@ import { journalRow } from "./entity.js";
 import { active, cancelButton, follow, loadJobs, openEntity, progress, queuePage, queueRow, submit, titleOf, undo, working } from "./jobs.js";
 import { loadEntities } from "./list.js";
 import { $, state } from "./state.js";
-import { amount, amountOf, block, button, duration, encoded, german, headline, icon, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
+import { amount, amountOf, block, button, duration, encoded, german, headline, icon, iconButton, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
 import { api, el, formatNumber, formatTime, formatValue, nsToMs, parseNumber, toInput } from "./util.js";
 
 const DAY = 86400000;
@@ -51,6 +51,9 @@ function nameRow(f, key, title, sub, names, empty = "Name wählen oder tippen") 
 const FORMULA = "neu = alt × Faktor + Offset";
 const formulaRows = (f) => [numberRow(f, "factor", "Faktor", "Zum Beispiel 0,001 von Wh nach kWh"), numberRow(f, "offset", "Offset", FORMULA)];
 
+// Only missing attributes, no values
+const filling = (f) => f.mode === "fields";
+
 const switchRow = (f, key, title, sub) => row(title, sub, toggleSwitch(Boolean(f[key]), title, () => change({ [key]: !f[key] })));
 
 const legendChart = (p, extra = {}) => p.charts?.length && chart({
@@ -58,13 +61,55 @@ const legendChart = (p, extra = {}) => p.charts?.length && chart({
 });
 const noChart = () => el("p", { class: "none" }, "Für diese Auswahl gibt es keine Kurve.");
 
+// --- part of the chart when condensing ------------------------------------------
+
+const VIEWS = [[600, "10 min"], [3600, "1 h"], [21600, "6 h"], [86400, "24 h"], [604800, "7 T"]];
+
+let lookTimer;
+function look(from, to) {
+  const { job } = state, p = job.preview;
+  Object.assign(job, { view: { of: p.example, from: Math.round(from), to: Math.round(to) }, moving: true });
+  renderPage();
+  clearTimeout(lookTimer);
+  const { view, body } = job;
+  lookTimer = setTimeout(run(async () => {
+    const found = await api("job/preview", "POST", { kind: job.kind, ...body, ...view, example: view.of });
+    if (job.view !== view || job.body !== body) return;
+    Object.assign(job, { moving: false, preview: { ...job.preview, ...found } });
+    if (state.job === job && state.page === "care") renderPage();
+  }), 200);
+}
+
+function viewer(p) {
+  const { view, moving } = state.job;
+  const [from, to] = moving ? [view.from, view.to] : [p.from, p.to];
+  const span = to - from, middle = (from + to) / 2;
+  const inside = (rows) => (moving ? rows.filter(([t]) => t >= from && t <= to) : rows);
+  const length = VIEWS.find(([s]) => Math.abs((view?.of === p.example ? view.to - view.from : span) / 1000 / s - 1) < 0.05)?.[0];
+  const start = el("input", { id: "view-from", type: "datetime-local", "aria-label": "Ausschnitt ab", value: toInput(new Date(from)) });
+  start.addEventListener("change", run(() => { const time = new Date(start.value).getTime(); if (!Number.isNaN(time)) look(time, time + span); }));
+  const curve = legendChart({ from, to, charts: p.charts.map((c) => ({ ...c, points: inside(c.points), ...(c.band && { band: inside(c.band) }) })) }, {
+    brush: { start: () => {}, zoom: look, change: (mark) => (mark && mark[1] - mark[0] > span / 50 ? look(...mark) : renderPage()) },
+  });
+  return [
+    el("div", { class: "controls view" },
+      segments(VIEWS.map(([s, text]) => [String(s), text]), String(length ?? ""), (s) => look(middle - s * 500, middle + s * 500), "Länge des Ausschnitts"),
+      el("div", { class: "pager" },
+        iconButton("chevron-left", "Ausschnitt früher", () => look(from - span, to - span), { id: "view-back", disabled: from <= p.first }),
+        start,
+        iconButton("chevron-right", "Ausschnitt später", () => look(from + span, to + span), { id: "view-next", disabled: to > p.last }))),
+    curve || el("p", { class: "none" }, moving ? "Wird geladen." : p.shown?.[0] ? "Texte ohne Zahl haben keine Kurve." : "In diesem Ausschnitt gibt es keine Werte."),
+    el("p", { class: "hint" }, `${p.shown ? `Im Ausschnitt: aus ${formatNumber(p.shown[0])} ${p.shown[0] === 1 ? "Wert" : "Werten"} ${p.shown[1] === 1 ? "wird" : "werden"} ${formatNumber(p.shown[1])}. ` : ""}${matchMedia("(pointer: coarse)").matches ? "Zwei Finger zoomen." : "Ziehen vergrößert einen Teil, Strg und Mausrad zoomt."}`),
+  ];
+}
+
 // --- the jobs -------------------------------------------------------------------
 
 const AGES = [1, 7, 30, 90, 180, 365, 730, 1095];
 
 export const JOBS = {
   import: {
-    icon: "database-import-outline", title: "Daten übernehmen", text: "Aus einer anderen Messreihe, Datenbank, CSV-Datei oder der HA-Statistik", go: "Übernehmen",
+    icon: "database-import-outline", title: "Daten übernehmen", text: "Aus einer anderen Messreihe, Datenbank, CSV-Datei oder Home Assistant", go: "Übernehmen",
     start: () => ({ entity: "", source: "own", mode: "before", factor: 1, offset: 0, database: "", measurement: "", sourceField: "", server: false, url: "", username: "", password: "" }),
     form(f) {
       const other = f.source === "db";
@@ -77,7 +122,7 @@ export const JOBS = {
         return row(title, "", input, { label: `job-${key}`, cls: "wide" });
       };
       return [
-        el("div", { class: "row wide" }, segments([["own", "Messreihe", "Eine andere Messreihe in dieser Datenbank, zum Beispiel nach einer Umbenennung"], ["db", "Datenbank"], ["csv", "CSV"], ["statistics", "HA-Statistik"]], f.source, (source) => change({ source, database: "", measurement: "", names: null, fields: null, databases: null, mode: f.mode }), "Quelle")),
+        el("div", { class: "row wide" }, segments([["own", "Messreihe", "Eine andere Messreihe in dieser Datenbank, zum Beispiel nach einer Umbenennung"], ["db", "Datenbank"], ["csv", "CSV"], ["history", "HA-Verlauf", "Fehlende Attribute, etwa aus den letzten 10 Tagen"], ["statistics", "HA-Statistik"]], f.source, (source) => change({ source, database: "", measurement: "", names: null, fields: null, databases: null, mode: source === "history" ? "fields" : f.source === "history" || !["own", "db"].includes(source) && filling(f) ? "before" : f.mode }), "Quelle")),
         other ? [
           switchRow(f, "server", "Anderer Server", "Sonst der gleiche wie unter Vorgaben"),
           f.server ? [text("url", "Adresse", { placeholder: "http://192.168.1.10:8086", inputmode: "url" }), text("username", "Benutzer"), text("password", "Passwort", { type: "password", autocomplete: "new-password" })] : null,
@@ -90,14 +135,14 @@ export const JOBS = {
         ] : null,
         f.source === "own" || (other && f.database) ? [
           nameRow(f, "measurement", "Quelle", "Name in InfluxDB", f.names),
-          f.fields?.length > 1 ? row("Feld", "Aus welchem Feld der Wert kommt", picker([["", "automatisch"], ...f.fields.map((x) => [x, x])], f.sourceField, (sourceField) => change({ sourceField }), { id: "job-field" }), { label: "job-field" }) : null,
+          f.fields?.length > 1 && !filling(f) ? row("Feld", "Aus welchem Feld der Wert kommt", picker([["", "automatisch"], ...f.fields.map((x) => [x, x])], f.sourceField, (sourceField) => change({ sourceField }), { id: "job-field" }), { label: "job-field" }) : null,
         ] : null,
         f.source === "csv" ? csvRows(f) : null,
         f.source === "statistics" ? statisticRows(f) : null,
         pickEntity(f, "Ziel", [["", "Bitte wählen"], ...entityOptions()], "Entität, deren Verlauf ergänzt wird"),
-        row("Was gilt, wo beide Werte haben", "", picker([["before", "Nur die Zeit davor"], ["gaps", "Davor, danach und Lücken ab 3 h"], ["replace", "Quelle ersetzt Ziel"]], f.mode, (mode) => change({ mode }), { id: "job-mode" }), { label: "job-mode" }),
-        formulaRows(f),
-        f.source === "own" || other ? switchRow(f, "attributes", "Attribute mitnehmen", "Auch die anderen Felder der Quelle") : null,
+        f.source === "history" ? null : row("Was gilt, wo beide Werte haben", "", picker([["before", "Nur die Zeit davor"], ["gaps", "Davor, danach und Lücken ab 3 h"], ["replace", "Quelle ersetzt Ziel"], ...(f.source === "own" || other ? [["fields", "Nur fehlende Attribute ergänzen"]] : [])], f.mode, (mode) => change({ mode }), { id: "job-mode" }), { label: "job-mode" }),
+        filling(f) ? el("p", { class: "hint" }, `Gespeicherte Werte bekommen die Attribute, die ihnen fehlen, mit dem Stand von damals. Vorhandenes wird nie überschrieben, neue Werte kommen nicht dazu. Ergänzt wird, was auf der Seite der Entität eingeschaltet ist.${f.source === "history" ? " Werte von vor dem Einschalten holt dort „HA-Verlauf übernehmen“." : ""}`) : formulaRows(f),
+        !filling(f) && (f.source === "own" || other) ? switchRow(f, "attributes", "Attribute mitnehmen", "Auch die anderen Felder der Quelle") : null,
       ];
     },
     body(f) {
@@ -107,6 +152,7 @@ export const JOBS = {
         if (!f.upload) return "Bitte eine Datei wählen.";
         return { ...base, source: "csv", upload: f.upload, zone: Intl.DateTimeFormat().resolvedOptions().timeZone, time: f.time, value: f.value, only: f.only };
       }
+      if (f.source === "history") return { entity: f.entity, source: "history", mode: "fields" };
       if (f.source === "statistics") return { ...base, source: "statistics", statistic: f.statistic || f.entity };
       if (f.source === "db" && !f.database) return "Bitte die Datenbank der Quelle wählen.";
       if (!f.measurement) return "Bitte die Quelle wählen.";
@@ -115,12 +161,17 @@ export const JOBS = {
         connection: f.source === "db" ? { database: f.database, ...(f.server && { url: f.url, username: f.username, password: f.password }) } : {},
       };
     },
-    preview: (f, p) => [
+    preview: (f, p) => filling(f) ? [
+      p.field ? el("h3", {}, p.field) : null,
+      legendChart(p) || (p.count ? el("p", { class: "hint" }, "Texte haben keine Kurve.") : noChart()),
+      p.fields?.map((x) => row(x.name, `zum Beispiel ${formatValue({}, typeof x.example === "number" ? x.example : null, String(x.example))}`, value(`${p.estimated ? "etwa " : ""}${amount(x.count)}`))),
+    ] : [
       legendChart(p) || noChart(),
-      p.checks.map((c) => row(c.text, c.detail, icon(c.ok === false ? "alert-circle-outline" : c.ok ? "check-circle-outline" : "alert-circle-outline"), { cls: c.ok === false ? "bad" : c.ok ? "good" : "" })),
+      p.checks?.map((c) => row(c.text, c.detail, icon(c.ok === false ? "alert-circle-outline" : c.ok ? "check-circle-outline" : "alert-circle-outline"), { cls: c.ok === false ? "bad" : c.ok ? "good" : "" })),
       p.factor_hint ? note(p.factor_hint === 1 ? "Mit dem Faktor 1 passen beide zusammen." : `Mit dem Faktor ${german(p.factor_hint)} passen beide zusammen.`, button("Einsetzen", () => change({ factor: p.factor_hint }), "main")) : null,
     ],
     effect(f, p) {
+      if (filling(f)) return p.count ? { ok: true, go: "Ergänzen", text: [el("b", {}, `${p.estimated ? "Etwa " : ""}${amount(p.count)} ${p.count === 1 ? "wird" : "werden"} ergänzt. `), "Vorhandenes bleibt, wie es ist. Eine Sicherung bleibt 30 Tage."] } : { text: "Hier fehlt nichts, was die Quelle kennt." };
       if (f.source === "csv" && p.names?.length > 1 && !f.only) return { text: "In der Datei stehen mehrere Reihen. Bitte links eine wählen." };
       if (!p.count) return { text: f.mode === "before" ? "Die Quelle hat keine Werte aus der Zeit vor dem Ziel." : "Es gibt nichts zu übernehmen." };
       return { ok: true, text: [el("b", {}, `${amount(p.count)} ${p.count === 1 ? "kommt" : "kommen"} dazu. `), p.replaced ? `${amount(p.replaced)} im Ziel werden ersetzt.` : "Vorhandene Werte bleiben, wie sie sind."] };
@@ -149,7 +200,7 @@ export const JOBS = {
     },
     body: (f) => ({ entity: f.entity, days: f.days, method: f.method, seconds: f.seconds, rule: f.rule && !isCopy(f.entity) }),
     preview: (f, p) => [
-      p.charts.length ? [el("h3", {}, `Beispiel: ${nameOf(p.example)}`), legendChart(p) || el("p", { class: "hint" }, "Texte ohne Zahl haben keine Kurve.")] : el("p", { class: "none" }, !p.before ? "So alte Werte gibt es noch nicht." : f.method === "equal" ? "Hier gibt es keine überflüssigen gleichen Werte." : "Diese Werte sind schon so dicht oder dünner."),
+      p.charts.length ? [el("h3", {}, `Beispiel: ${nameOf(p.example)}`), viewer(p)] : el("p", { class: "none" }, !p.before ? "So alte Werte gibt es noch nicht." : f.method === "equal" ? "Hier gibt es keine überflüssigen gleichen Werte." : "Diese Werte sind schon so dicht oder dünner."),
       p.before ? bars([{ name: "vorher", count: p.before }, { name: p.estimated ? "danach, etwa" : "danach", count: p.after }]) : null,
       p.estimated ? el("p", { class: "hint" }, "Geschätzt aus Stichproben, bei so vielen Werten dauert das Zählen zu lange.") : null,
       p.affected.length > 1 ? [el("h3", {}, "Am meisten"), p.affected.slice(0, 8).map((x) => row(nameOf(x.id), "", value(`${formatNumber(x.before)} → ${formatNumber(x.after)}`)))] : null,
@@ -398,6 +449,7 @@ async function change(update) {
   const { job } = state;
   Object.assign(job.form, update);
   if ("entity" in update) job.form.fields = job.kind === "change" ? null : job.form.fields;
+  if ("entity" in update) job.view = null;
   if (job.kind === "outliers" && "points" in update) job.form.spared = null;
   Object.assign(job, { done: null, id: null });
   document.activeElement?.blur();
@@ -418,12 +470,12 @@ function plan(delay = 250) {
   timer = setTimeout(async () => {
     let preview = null, error = "";
     try {
-      preview = await api("job/preview", "POST", { kind: job.kind, ...body });
+      preview = await api("job/preview", "POST", { kind: job.kind, ...body, ...job.view });
     } catch (problem) {
       error = problem.message;
     }
     if (request !== job.request) return;
-    Object.assign(job, { preview: preview ?? (job.form.source === "csv" && job.preview ? { ...job.preview, count: 0, checks: [], charts: [] } : null), error, loading: false });
+    Object.assign(job, { moving: false, preview: preview ?? (job.form.source === "csv" && job.preview ? { ...job.preview, count: 0, checks: [], charts: [] } : null), error, loading: false });
     if (state.job === job) renderPage();
   }, delay);
 }

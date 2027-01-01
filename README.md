@@ -43,7 +43,7 @@ gegen die aktuelle Version und die Beta von Home Assistant.
 | `care.py` | Aufträge für gespeicherte Werte |
 | `jobs.py` | Warteschlange der Aufträge |
 | `copies.py` | Kopien von Messreihen |
-| `sources.py`, `condense.py` | Quellen zum Übernehmen, Verdichten |
+| `sources.py`, `fill.py`, `condense.py` | Quellen zum Übernehmen, Attribute nachtragen, Verdichten |
 | `guard.py`, `held.py` | Fehlwerte erkennen und zurückhalten |
 | `overview.py` | Stundenwerte für schnelle lange Graphen |
 | `stats.py` | Schreibmengen und Größe |

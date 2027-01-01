@@ -614,6 +614,16 @@ class InfluxV1:
         series = results[0].get("series")
         return series[0]["values"][0][1] if series else 0
 
+    async def liveliest(
+        self, measurement: str, name: str, start: int, end: int, seconds: int
+    ) -> int | None:
+        """Start of the time slot in which a number varies most."""
+        rows = await self._grouped(
+            measurement, f"spread({ident(name)})", start, end, seconds * 10**9
+        )
+        best = max(rows, key=lambda row: (row[1] or 0, row[0]), default=None)
+        return best[0] if best and best[1] else None
+
     async def means(
         self, measurement: str, name: str, start: int, end: int, seconds: int
     ) -> dict[int, float]:

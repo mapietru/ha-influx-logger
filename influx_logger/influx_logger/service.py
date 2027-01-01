@@ -696,7 +696,7 @@ class Service:
         if first is None:
             return nothing
         before = await self.influx.neighbour(name, first, before=True) or 0
-        rows = await self._history_before(entity_id, before, first)
+        rows = await self.recorded(entity_id, before, first)
         # Without writing, new texts must not get a number yet
         numbers = self.settings.numbers(entity_id)
         if not write:
@@ -726,7 +726,7 @@ class Service:
             "end": str(points[-1].ts),
         }
 
-    async def _history_before(
+    async def recorded(
         self, entity_id: str, start: int, end: int
     ) -> list[tuple[int, dict[str, Any]]]:
         """Recorded states of a period, day by day to keep the answers small."""

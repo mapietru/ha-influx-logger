@@ -21,7 +21,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .condense import CARRY_NS, DISTANCES, SLOTS, Condenser, Thinner
 from .copies import Copies
 from .errors import NotPossible
+from .fill import TOLERANCE_NS, Filler, field_names
 from .guard import is_counter
+from .ha import to_ns
 from .influx_v1 import InfluxError, InfluxUnreachable, InfluxV1, ident
 from .influx_v1 import text as quoted
 from .jobs import CANCELLED, FAILED, Job, Queue
@@ -39,6 +41,7 @@ from .rules import (
     STORE_BOOL,
     STORE_TIME,
     StateNumbers,
+    add_attributes,
     build_tags,
     entity_kind,
     pair_number,
@@ -52,6 +55,7 @@ from .sources import (
     Fields,
     MemorySource,
     Range,
+    Row,
     SourceError,
     plain_number,
     statistics_rows,
@@ -64,6 +68,15 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 DAY_NS = 24 * HOUR_NS
+# Points that are read for the preview of missing attributes
+FILL_SAMPLE = 50_000
+# Lengths of the chart in the preview of condensing in seconds, slots it should
+# show, points that are read for it, steps of the band
+VIEWS = (600, 3600, 21_600, 86_400, 604_800)
+VIEW_SLOTS = 60
+VIEW_POINTS = 50_000
+VIEW_BAND = 800
+MIN_VIEW = 60 * SECOND
 WEEK_NS = 7 * DAY_NS
 MAIN = (FIELD_VALUE, FIELD_BOOL, FIELD_STATE)
 BATCH = 5000
@@ -136,6 +149,18 @@ def best_fit(pairs: list[tuple[float, float]]) -> dict[str, float] | None:
 
 
 @dataclass(frozen=True, slots=True)
+class _Filling:
+    """What belongs to the job for missing attributes."""
+
+    filler: Filler
+    name: str
+    names: list[str]
+    start: int
+    end: int
+    note: str
+
+
+@dataclass(frozen=True, slots=True)
 class _Condensing:
     """What to condense and how."""
 
@@ -179,6 +204,24 @@ def _length(seconds: int) -> str:
         if seconds % size == 0:
             return f"{seconds // size} {unit}"
     return f"{seconds} s"
+
+
+def _band(points: list[Point], start: int, end: int) -> list[tuple[int, float, float]]:
+    """Minimum and maximum of condensed points, [ms, low, high], a few hundred."""
+    width = max(1, (end - start) // VIEW_BAND)
+    found: dict[int, tuple[int, float, float]] = {}
+    for point in points:
+        if (value := plain_number(point.fields.get(FIELD_VALUE))) is None:
+            continue
+        low = float(point.fields.get(FIELD_MIN, value))
+        high = float(point.fields.get(FIELD_MAX, value))
+        key = (point.ts - start) // width
+        if key in found:
+            ts, a, b = found[key]
+            found[key] = ts, min(a, low), max(b, high)
+        else:
+            found[key] = point.ts // 1_000_000, low, high
+    return list(found.values())
 
 
 def _integer(data: dict[str, Any], key: str) -> int:
@@ -547,10 +590,41 @@ class Care:
                 raise SourceError(
                     f"Home Assistant hat keine Langzeitstatistik von {statistic}."
                 )
+        elif kind == "history":
+            source = MemorySource(await self._recorded(entity_id))
+            if not source.data:
+                raise SourceError("Home Assistant hat keinen Verlauf dieser Entität.")
         else:
             raise SourceError("Unbekannte Quelle.")
         await source.open()
         return source, info
+
+    async def _recorded(self, entity_id: str) -> list[Row]:
+        """Attributes from the detailed history of HA, as fields."""
+        name = self._service.settings.measurement(entity_id)
+        first = await self._influx.neighbour(name, 0, before=False)
+        if first is None:
+            return []
+        selected = self._service.settings.rules(entity_id).attributes or ()
+        rows: list[Row] = []
+        of = self._service.origin(entity_id)
+        for ts, row in await self._service.recorded(of, first - DAY_NS, time.time_ns()):
+            fields: Fields = {}
+            if row["s"] not in NO_VALUE_STATES:
+                add_attributes(fields, row.get("a") or {}, selected)
+            rows.append((ts, fields))
+        if state := self._service.states.get(of):
+            # HA writes its history some seconds late, or not at all any more: what
+            # was between the last entry and the present state is unknown
+            now = to_ns(state["last_updated"])
+            if not rows or now > rows[-1][0] + TOLERANCE_NS:
+                if rows:
+                    rows.append((rows[-1][0] + 2 * TOLERANCE_NS, {}))
+                fields = {}
+                if state["state"] not in NO_VALUE_STATES:
+                    add_attributes(fields, state["attributes"], selected)
+                rows.append((now, fields))
+        return rows
 
     async def _read_csv(self, data: dict[str, Any]) -> tuple[CsvFile, MemorySource]:
         upload = str(data.get("upload") or "")
@@ -623,6 +697,8 @@ class Care:
         # Nothing from the future, it would hide the present values
         first, last = extent[0], min(extent[1], time.time_ns())
         mode = str(data.get("mode") or "before")
+        if data["source"] == "history":
+            raise InvalidSettings("Aus dem HA-Verlauf werden nur Attribute ergänzt.")
         ranges = await self._free(name, names, first, last, mode)
         return {
             "source": source,
@@ -639,6 +715,8 @@ class Care:
         }
 
     async def _preview_import(self, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get("mode") == "fields":
+            return await self._preview_fill(data)
         plan = await self._plan_import(data)
         entity_id = str(data["entity"])
         source, name, names = plan["source"], plan["name"], plan["names"]
@@ -830,6 +908,8 @@ class Care:
         return convert
 
     async def _run_import(self, job: Job, data: dict[str, Any]) -> str:
+        if data.get("mode") == "fields":
+            return await self._run_fill(job, data)
         plan = await self._plan_import(data)
         entity_id, name = str(data["entity"]), plan["name"]
         ranges = plan["ranges"]
@@ -882,6 +962,110 @@ class Care:
             await self._finish(copy, error)
         return f"{_amount(count)} übernommen."
 
+    # --- missing attributes -------------------------------------------------
+
+    async def _plan_fill(self, data: dict[str, Any]) -> _Filling:
+        entity_id, kind = str(data["entity"]), data.get("source")
+        self._service.require_known(entity_id)
+        if kind not in ("influx", "history"):
+            raise InvalidSettings("Diese Quelle kennt keine Attribute.")
+        attributes = self._service.settings.rules(entity_id).attributes
+        if not attributes:
+            raise NotPossible(
+                "Hier werden keine Attribute aufgezeichnet. Bitte zuerst auf der Seite"
+                " der Entität die gewünschten einschalten."
+            )
+        name = self._service.settings.measurement(entity_id)
+        types = await self._influx.fields(name)
+        names = [x for x in MAIN if x in types]
+        extent = await self._influx.extent(name, names) if names else None
+        if extent is None:
+            raise NotPossible("Im Ziel gibt es noch keine Werte zum Ergänzen.")
+        source, _ = await self._source(data | {"field": ""})
+        known = await source.extent()
+        if known is None:
+            raise SourceError("In der Quelle gibt es keine Werte.")
+        # The state of HA is valid until now, another database may have ended
+        last = time.time_ns() if kind == "history" else known[1]
+        start, end = max(known[0], extent[0]), min(last, extent[1])
+        # The row that was valid at the first point is older than it
+        begin = await source.before(start)
+        filler = Filler(source.rows([(begin, end)]), field_names(attributes), types)
+        note = "alle Attribute" if attributes == "all" else ", ".join(attributes)
+        return _Filling(filler, name, names, start, end, note)
+
+    async def _preview_fill(self, data: dict[str, Any]) -> dict[str, Any]:
+        plan = await self._plan_fill(data)
+        filler, start, end = plan.filler, plan.start, plan.end
+        total = 0
+        if start <= end:
+            total = await self._influx.count(plan.name, plan.names, start, end)
+        count, seen = 0, 0
+        changed: list[Point] = []
+        stored: list[Point] = []
+        if total:
+            async for points in self._influx.iter_points(plan.name, start, end):
+                await filler.load(points[-1].ts)
+                found = [x for x in map(filler.change, points) if x]
+                count += len(found)
+                seen += len(points)
+                changed += found
+                stored += points
+                if seen >= FILL_SAMPLE:
+                    break
+        estimated = 0 < seen < total
+        if estimated:
+            count = round(count * total / seen)
+        fields = [
+            {
+                "name": name,
+                "attribute": name.removesuffix("_str").removesuffix("_"),
+                "count": number,
+                "example": filler.examples[name],
+            }
+            for name, number in sorted(filler.added.items(), key=lambda x: -x[1])
+        ]
+        charts = []
+        numeric = [x["name"] for x in fields if plain_number(x["example"]) is not None]
+        if numeric:
+            for title, part in (("vorhanden", stored), ("ergänzt", changed)):
+                values = [
+                    (p.ts, {FIELD_VALUE: p.fields[numeric[0]]})
+                    for p in part
+                    if numeric[0] in p.fields
+                ]
+                if values:
+                    shown = await MemorySource(values).chart(values[0][0], values[-1][0])
+                    charts.append({"name": title, "points": shown})
+        return {
+            "count": count,
+            "estimated": estimated,
+            "fields": fields,
+            "field": numeric[0] if numeric else None,
+            "from": start // 1_000_000,
+            "to": (stored[-1].ts if stored else end) // 1_000_000,
+            "charts": self.charts(charts),
+        }
+
+    async def _run_fill(self, job: Job, data: dict[str, Any]) -> str:
+        plan = await self._plan_fill(data)
+        if plan.start > plan.end:
+            raise NotPossible("Ziel und Quelle überschneiden sich nicht.")
+        job.total = await self._influx.count(plan.name, plan.names, plan.start, plan.end)
+        count = await self._rewrite(
+            job,
+            plan.name,
+            "fill",
+            plan.filler.change,
+            plan.start,
+            plan.end,
+            prepare=plan.filler.load,
+            note=plan.note,
+        )
+        if not count:
+            return "Es hat nichts gefehlt."
+        return f"{_amount(count)} ergänzt."
+
     # --- condense ---------------------------------------------------------
 
     def _condensable(self) -> list[str]:
@@ -926,6 +1110,10 @@ class Care:
 
     async def _preview_condense(self, data: dict[str, Any]) -> dict[str, Any]:
         plan = self._plan_condense(data)
+        if example := str(data.get("example") or ""):
+            # Only another part of the chart, the numbers are known
+            self._service.require_known(example)
+            return await self._example(example, plan, data)
         before = after = 0
         affected = []
         estimated = False
@@ -955,7 +1143,10 @@ class Care:
             "charts": [],
         }
         if affected:
-            result |= await self._example(result["affected"][0]["id"], plan)
+            found = result["affected"][0]["id"]
+            # The chosen part stays while the slots are tried out
+            view = data if data.get("of") == found else {}
+            result |= await self._example(found, plan, view)
         return result
 
     async def _count_slots(
@@ -1005,30 +1196,65 @@ class Care:
             return read, kept, True
         return old, min(old, max(1, round(old * kept / read))) if read else old, False
 
-    async def _example(self, entity_id: str, plan: _Condensing) -> dict[str, Any]:
-        """The newest hours that would be condensed, before and after."""
+    async def _example(
+        self, entity_id: str, plan: _Condensing, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """A part of what would be condensed, before and after.
+
+        Without a wish it is the part of the last days in which most happens.
+        """
         name = self._service.settings.measurement(entity_id)
-        last = await self._influx.neighbour(name, plan.end, before=True) or plan.end
+        field = FIELD_VALUE
+        if plan.equal and FIELD_VALUE not in await self._influx.fields(name):
+            field = FIELD_BOOL
         slot = plan.seconds * SECOND
-        start = (last - 36 * slot) // slot * slot
-        points = await self._influx.points(name, start, plan.end - 1, 20_000)
+        first = await self._influx.neighbour(name, 0, before=False) or plan.end
+        last = await self._influx.neighbour(name, plan.end, before=True) or plan.end
+        if data.get("from") is not None and data.get("to") is not None:
+            start, end = (_integer(data, key) * 1_000_000 for key in ("from", "to"))
+            length = min(max(end - start, MIN_VIEW), last - first + 2 * MIN_VIEW)
+            # Beside the values there is nothing to see
+            start = max(min(start, last - length // 2), first - length // 2)
+        else:
+            length = (
+                next((x for x in VIEWS if x >= VIEW_SLOTS * plan.seconds), VIEWS[-1])
+                * SECOND
+            )
+            start = last - length
+            since = max(first, last - max(7 * DAY_NS, 8 * length))
+            busy = await self._influx.liveliest(
+                name, field, since, plan.end - 1, length // SECOND
+            )
+            if busy is not None:
+                start = busy
+        start = start // slot * slot
+        end = min(start + length, plan.end)
+        number = await self._influx.count(name, [field], start, end - 1)
+        if number > VIEW_POINTS:
+            end = max(start + slot, start + (end - start) * VIEW_POINTS // number)
+        points = await self._influx.points(name, start, end - 1, 2 * VIEW_POINTS)
         reducer = self._reducer(entity_id, plan)
         reducer.add(points)
-        charts = [
-            {
-                "name": title,
-                "points": [
-                    (p.ts, p.fields.get(FIELD_VALUE, p.fields.get(FIELD_BOOL)))
-                    for p in found
-                ],
-            }
-            for title, found in (("vorher", points), ("danach", reducer.take()))
-        ]
+        reduced = reducer.take()
+        charts = []
+        for title, found in (("vorher", points), ("danach", reduced)):
+            rows = [
+                (p.ts, {FIELD_VALUE: p.fields.get(FIELD_VALUE, p.fields.get(FIELD_BOOL))})
+                for p in found
+            ]
+            shown = await MemorySource(rows).chart(start, end) if rows else []
+            charts.append({"name": title, "points": shown})
+        result = self.charts(charts)
+        if any(FIELD_MIN in p.fields for p in reduced):
+            result[1]["band"] = _band(reduced, start, end)
         return {
             "example": entity_id,
             "from": start // 1_000_000,
-            "to": (last + slot) // 1_000_000,
-            "charts": self.charts(charts),
+            "to": end // 1_000_000,
+            "first": first // 1_000_000,
+            "last": last // 1_000_000,
+            "shown": [len(points), len(reduced)],
+            "charts": result,
         }
 
     async def _run_condense(self, job: Job, data: dict[str, Any]) -> str:
@@ -1396,9 +1622,14 @@ class Care:
         change: Callable[[Point], Point | None],
         start: int,
         end: int,
+        prepare: Callable[[int], Awaitable[None]] | None = None,
+        note: str = "",
     ) -> int:
-        """Write points again with other fields, in portions and with a copy."""
-        copy = self._service.journal.begin(name, action)
+        """Write points again with other fields, in portions and with a copy.
+
+        prepare: called before each portion with the time of its last point.
+        """
+        copy = self._service.journal.begin(name, action, note=note)
         if job:
             job.entry = copy.entry.id
         error: BaseException | None = None
@@ -1407,6 +1638,10 @@ class Care:
         try:
             async for points in self._influx.iter_points(name, start, end):
                 self.check()
+                if prepare:
+                    await prepare(points[-1].ts)
+                    if job:
+                        job.done += len(points)
                 changed = [x for x in map(change, points) if x]
                 if not changed:
                     joined = False
@@ -1419,7 +1654,7 @@ class Care:
                 joined = True
                 await self._write(changed)
                 count += len(changed)
-                if job:
+                if job and not prepare:
                     job.done += len(changed)
             copy.entry.count = count
         except BaseException as err:

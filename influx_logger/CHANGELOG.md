@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.1
+
+**Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
+sie sind. Kein Auftrag startet von selbst.
+
+Neu
+
+- Attribute nachtragen: Wird ein Attribut später eingeschaltet, lässt es sich in schon gespeicherte
+  Werte ergänzen, aus dem HA-Verlauf oder einer anderen Datenbank. Vorhandenes wird nie
+  überschrieben
+- Vorschau beim Verdichten: Der Ausschnitt lässt sich verschieben, zoomen und per Datum wählen. Er
+  beginnt dort, wo sich viel tut, und zeigt auch Min und Max
+
+Behoben
+
+- „HA-Verlauf übernehmen“ meldete immer, dass es keine weiteren Werte gibt, auch wenn welche
+  angeboten wurden
+
 ## 0.6.0
 
 **Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie

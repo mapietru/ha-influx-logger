@@ -18,12 +18,12 @@ function pauseOf(points) {
   return Math.max(60000, 4 * gaps[gaps.length >> 1]);
 }
 
-// series: [{name, points: [[ms, number]], step, hold}], states: texts instead of numbers.
+// series: [{name, points: [[ms, number]], step, hold, band: [[ms, low, high]]}], states: texts instead of numbers.
 // marks: [[ms, number]]. brush: {mark, start, change, zoom}, marking a part of the time.
 export function chart({ series, from, to, states, unit, tip, marks = [], brush, name, cls = "" }) {
   const shown = series.filter((s) => s.points.length);
   if (!shown.length) return null;
-  const numbers = [...shown.flatMap((s) => s.points.map((p) => p[1])), ...marks.map((p) => p[1])];
+  const numbers = [...shown.flatMap((s) => s.points.map((p) => p[1])), ...marks.map((p) => p[1]), ...shown.flatMap((s) => (s.band ?? []).flatMap((p) => [p[1], p[2]]))];
   let ticks, low, high, label;
   if (states) {
     ticks = states.map((_, i) => i).filter((i) => i % Math.ceil(states.length / 12) === 0);
@@ -45,6 +45,13 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
       return i && (step || states || t - points[i - 1][0] > pause) ? `H${px}V${py}` : `${i ? "L" : ""}${px} ${py}`;
     }).join("");
   };
+  // Smallest and largest value of each slot, valid until the next one
+  const area = (rows) => {
+    const at = (t) => (x(t) * 10).toFixed(2), edge = (i) => at(rows[i + 1]?.[0] ?? end);
+    const upper = rows.map(([t, , top], i) => `${i ? "L" : "M"}${at(t)} ${y(top).toFixed(2)}H${edge(i)}`);
+    const lower = rows.map(([t, bottom], i) => `L${edge(i)} ${y(bottom).toFixed(2)}H${at(t)}`).reverse();
+    return `${upper.join("")}${lower.join("")}Z`;
+  };
   const dot = (t, number, kind = "") => el("span", { class: `dot ${kind}`, style: `left:${x(t)}%;top:${y(number)}%` });
   const top = ticks[ticks.length - 1];
   const tickText = (number) => (number === top && unit ? `${label(number)} ${unit}` : label(number));
@@ -55,7 +62,7 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
   };
   drawBand(brush?.mark);
   const color = (s) => `c${series.indexOf(s) + 1}`;
-  const curves = svg("svg", { viewBox: "0 0 1000 100", preserveAspectRatio: "none", "aria-hidden": "true" }, ...shown.map((s) => svg("path", { d: path(s), class: color(s) })));
+  const curves = svg("svg", { viewBox: "0 0 1000 100", preserveAspectRatio: "none", "aria-hidden": "true" }, ...shown.filter((s) => s.band?.length).map((s) => svg("path", { d: area(s.band), class: `area ${color(s)}` })), ...shown.map((s) => svg("path", { d: path(s), class: color(s) })));
   const plot = el("div", { class: "plot", role: "img", "aria-label": name ?? "Verlauf" }, band,
     ticks.map((number) => el("div", { class: "tick", style: `top:${y(number)}%` }, el("span", { class: "cut" }, tickText(number)))),
     curves,
@@ -171,7 +178,7 @@ export function chart({ series, from, to, states, unit, tip, marks = [], brush, 
       const at = x(t);
       return el("span", { style: `left:${at}%;transform:translateX(${at > 95 ? "-100%" : at < 3 ? "0" : "-50%"})` }, text);
     })),
-    series.length > 1 ? el("p", { class: "legend" }, series.map((s) => el("span", {}, el("i", { class: color(s) }), s.name))) : null);
+    series.length > 1 ? el("p", { class: "legend" }, series.map((s) => el("span", {}, el("i", { class: color(s) }), s.name)), shown.filter((s) => s.band?.length).map((s) => el("span", {}, el("i", { class: `area ${color(s)}` }), "Min bis Max"))) : null);
   // Marks the values that are picked in the table
   node.pick = (points) => picked.replaceChildren(...points.filter(([, number]) => Number.isFinite(number)).map(([t, number]) => dot(t, number, "hit")));
   return node;

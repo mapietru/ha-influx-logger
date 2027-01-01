@@ -165,7 +165,7 @@ her.
 
 | Auftrag | Zweck |
 | --- | --- |
-| Daten übernehmen | Werte aus einer anderen Messreihe, Datenbank (InfluxDB 1.x), CSV-Datei oder der Statistik von Home Assistant |
+| Daten übernehmen | Werte aus einer anderen Messreihe, Datenbank (InfluxDB 1.x), CSV-Datei, dem Verlauf oder der Statistik von Home Assistant |
 | Alte Werte verdichten | Mittelwerte bilden oder gleiche Werte entfernen, einmal oder künftig jede Nacht |
 | Zahlen zu Texten | Allen gespeicherten Texten einer Reihe eine Zahl geben, auch einem Datum |
 | Ausreißer suchen | Unmögliche Werte finden und entfernen: zu klein, zu groß, kurze Sprünge, gefallene Zähler |
@@ -202,6 +202,21 @@ das nächtliche Verdichten.
 - **HA-Statistik** hat einen Wert je Stunde, dafür reicht sie oft Jahre zurück.
 - Übernommene Werte tragen das Tag `source` mit `import-…`.
 
+### Attribute nachtragen
+
+Ein Attribut, das du später einschaltest, fehlt in den Werten davor. Die App bietet dann an, es aus
+Home Assistant zu ergänzen. Später geht das bei der Entität unter **Attribute nachtragen**.
+
+- **HA-Verlauf** reicht so weit zurück, wie Home Assistant Einzelwerte aufhebt, üblich sind
+  10 Tage.
+- Für ältere Werte eine andere Messreihe oder Datenbank wählen und bei „Was gilt“ **Nur fehlende
+  Attribute ergänzen**. Die Felder müssen dort so heißen wie hier, bei der InfluxDB-Integration
+  von Home Assistant ist das so.
+- Jeder gespeicherte Wert bekommt das Attribut, das zu seiner Zeit galt. Vorhandenes wird nie
+  überschrieben. War ein Attribut damals nicht bekannt, bleibt es leer.
+- Neue Zeitpunkte entstehen nicht. Hat sich zwischen zwei Werten nur das Attribut geändert, ist
+  das erst ab dem nächsten Wert zu sehen.
+
 ### Alte Werte verdichten
 
 **Mittelwert:** zum Beispiel Werte, die älter als ein Jahr sind, auf 5 Minuten zusammenfassen.
@@ -210,6 +225,9 @@ Oder ein Sensor sendet viel zu oft, dann ab einem Tag auf 5 Sekunden bis eine St
 - Aus Messwerten wird der nach Dauer gewichtete Mittelwert. Kleinster und größter Wert bleiben als
   `logger_min` und `logger_max` am selben Punkt erhalten. Zähler behalten ihren letzten Stand.
 - Texte und Schalter bleiben unverändert.
+- Die **Vorschau** beginnt an einer Stelle der letzten Tage, an der sich viel tut. Mit den Pfeilen,
+  der Länge oder dem Datum siehst du jeden anderen Ausschnitt, mit der Maus oder zwei Fingern
+  zoomst du hinein. Die helle Fläche reicht vom kleinsten bis zum größten Wert.
 
 **Gleiche Werte entfernen:** Von gleichen Werten hintereinander bleiben der erste und der letzte,
 aus 000000111111 wird 0011. Das geht auch mit Texten und Schaltern, kein Wert wird verändert.

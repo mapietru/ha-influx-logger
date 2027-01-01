@@ -64,6 +64,11 @@ class DatabaseSource:
         """Times of the first and the last value."""
         return await self.influx.extent(self.measurement, self.names)
 
+    async def before(self, ts: int) -> int:
+        """Time of the last row up to a time, or the time itself."""
+        found = await self.influx.neighbour(self.measurement, ts, before=True)
+        return ts if found is None else found
+
     async def count(self, ranges: list[Range]) -> int:
         """Number of values in some ranges."""
         return sum(
@@ -123,6 +128,12 @@ class MemorySource:
         return self.data[
             bisect_left(self._times, start) : bisect_left(self._times, end + 1)
         ]
+
+    async def before(self, ts: int) -> int:
+        """Time of the last row up to a time, or the time itself."""
+        at = bisect_left(self._times, ts + 1)
+        found = self._times[at - 1] if at else None
+        return ts if found is None else found
 
     async def count(self, ranges: list[Range]) -> int:
         """Number of values in some ranges."""

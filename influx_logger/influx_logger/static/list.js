@@ -4,7 +4,7 @@ import { spark } from "./chart.js";
 import { $, keepView, state } from "./state.js";
 import { button, choice, encoded, icon, inOrder, run, segments, toast, toggleSwitch } from "./ui.js";
 import { api, el, formatNumber, formatState } from "./util.js";
-import { loadDetail, loadOffer, loadRange, loadValues, idle, select } from "./entity.js";
+import { loadDetail, loadOffer, offerAttribute, loadRange, loadValues, idle, select } from "./entity.js";
 
 const LIMIT = 400;
 const rowCache = new Map();
@@ -158,6 +158,7 @@ function entityRow(entity) {
 }
 
 export async function setAttribute(id, name, on) {
+  state.missing = null;
   await inOrder(async () => {
     await api(`entities/${encoded(id)}/attribute`, "POST", { name, on });
     if (state.selected === id) await loadDetail();
@@ -168,7 +169,7 @@ export async function setAttribute(id, name, on) {
 function attributeRow(entity, { name, value, on }) {
   const current = entity.id === state.selected && state.field === name;
   return cached(`${entity.id} ${name}`, [value, on, current], () => el("div", { class: `ent at ${current ? "cur" : ""}` },
-    toggleSwitch(on, `${name} von ${entity.name} mit aufzeichnen`, () => setAttribute(entity.id, name, !on)),
+    toggleSwitch(on, `${name} von ${entity.name} mit aufzeichnen`, async () => { await setAttribute(entity.id, name, !on); if (!on && state.selected === entity.id) offerAttribute(entity.id); }),
     el("button", {
       type: "button", class: "eb", title: `${name}, im Verlauf zeigen`,
       onclick: run(async () => {

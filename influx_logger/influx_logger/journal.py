@@ -19,7 +19,7 @@ _LOGGER = logging.getLogger(__name__)
 KEEP_DAYS = 30
 BATCH = 5000
 # Whole ranges are replaced, undoing means: put the saved range back
-RANGE_ACTIONS = ("condense", "import", "change", "drop", "map")
+RANGE_ACTIONS = ("condense", "import", "change", "drop", "map", "fill")
 RUNNING = "running"
 INTERRUPTED = "interrupted"
 

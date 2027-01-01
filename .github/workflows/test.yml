@@ -15,10 +15,12 @@ permissions:
 
 jobs:
   test:
-    name: Home Assistant ${{ matrix.version }}
+    name: Home Assistant ${{ matrix.version }}, ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
+        # In parallel, "rest" runs every file that is not named below
+        part: [live, care, ui, rest]
         version: >-
           ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'),
           github.event_name) && '["stable", "beta"]' || '["stable"]') }}
@@ -39,8 +41,10 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements-dev.txt
-      - run: playwright install --with-deps chromium
-      - run: ruff check . && ruff format --check .
+      - if: matrix.part == 'ui'
+        run: playwright install --with-deps chromium
+      - if: matrix.part == 'rest'
+        run: ruff check . && ruff format --check .
       - name: Start Home Assistant
         run: |
           cp -r tests/ha /tmp/ha
@@ -53,7 +57,16 @@ jobs:
         env:
           HA_URL: http://127.0.0.1:8123
           INFLUX_URL: http://127.0.0.1:8086
-        run: pytest -v
+        run: |
+          live="tests/test_live.py"
+          care="tests/test_live_care.py tests/test_live_series.py tests/test_live_jobs.py"
+          ui="tests/test_ui.py"
+          case "${{ matrix.part }}" in
+            live) pytest -v $live ;;
+            care) pytest -v $care ;;
+            ui) pytest -v $ui ;;
+            rest) pytest -v $(printf -- '--ignore=%s ' $live $care $ui) ;;
+          esac
       - name: Home Assistant log
         if: failure()
         run: docker logs ha

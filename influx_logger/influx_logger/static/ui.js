@@ -54,7 +54,7 @@ export function row(title, sub, right, { go, icon: name, cls = "", label } = {})
 
 export const value = (text, cls = "") => el("span", { class: `av ${cls}` }, text);
 
-export const segments = (items, current, pick, label) => el("div", { class: "seg", role: "group", "aria-label": label },
+export const segments = (items, current, pick, label) => el("div", { class: `seg ${items.length > 4 ? "many" : ""}`, role: "group", "aria-label": label },
   items.map(([key, text, title]) => el("button", { type: "button", title, "aria-pressed": String(key === current), onclick: run(() => pick(key)) }, text)));
 
 export const toggleSwitch = (on, label, change) => el("button", { class: "switch", type: "button", role: "switch", "aria-checked": String(on), "aria-label": label, onclick: run(change) }, el("span"));

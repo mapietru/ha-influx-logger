@@ -33,6 +33,7 @@ export const state = {
   confirm: null,
   // Values of the HA history that can be taken over: {id, count, start}
   offer: null,
+  missing: null,
   declined: new Set(),
   // Numbers for texts that are not saved yet: {text: input}
   draft: {},

@@ -2,11 +2,11 @@
 
 import { chart } from "./chart.js";
 import { condenseText, openJob } from "./care.js";
-import { openEntity, undo } from "./jobs.js";
+import { openEntity, submit, undo } from "./jobs.js";
 import { attributeText, loadEntities, neighbour, place, renderList, setAttribute, toggle } from "./list.js";
 import { groupedRows, ruleRows, STORE, summary } from "./rules.js";
 import { $, state } from "./state.js";
-import { amount, block, button, choice, encoded, german, headline, iconButton, inOrder, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
+import { amount, amountOf, block, button, choice, encoded, german, headline, iconButton, inOrder, note, picker, refill, row, run, segments, textInput, toast, toggleSwitch, value } from "./ui.js";
 import { api, el, formatNumber, formatState, formatTime, formatValue, nsToMs, parseNumber, RANGES, range, shifted, toInput, word } from "./util.js";
 import { moreInfo, navigate } from "./app.js";
 
@@ -15,7 +15,7 @@ const firstLimit = () => (!state.mark && matchMedia("(max-width: 1180px)").match
 const collate = new Intl.Collator("de", { numeric: true }).compare;
 
 export async function select(id) {
-  if (state.selected !== id) Object.assign(state, { detail: null, values: null, field: "", mark: null, limit: firstLimit(), picked: new Set(), editing: null, confirm: null, offer: null, draft: {}, adding: {}, stored: null, past: [], compare: null });
+  if (state.selected !== id) Object.assign(state, { detail: null, values: null, field: "", mark: null, limit: firstLimit(), picked: new Set(), editing: null, confirm: null, offer: null, missing: null, draft: {}, adding: {}, stored: null, past: [], compare: null });
   state.selected = id;
   $("split").classList.add("open");
   $("main").scrollTop = 0;
@@ -180,6 +180,7 @@ export async function loadOffer(force = false) {
   if (state.selected !== id) return null;
   state.offer = found.count ? { id, ...found } : null;
   renderEntity();
+  return state.offer;
   return found;
 }
 
@@ -225,6 +226,37 @@ async function rename(id, keep) {
   await api(`entities/${encoded(id)}/rename`, "POST", { keep });
   await Promise.all([loadEntities(), loadDetail()]);
   await loadValues();
+}
+
+const FROM_HISTORY = { source: "history", mode: "fields" };
+
+// After an attribute was switched on: does Home Assistant know it for older values?
+export async function offerAttribute(id) {
+  if (!state.entities.find((e) => e.id === id)?.on) return;
+  let found;
+  try {
+    found = await api("job/preview", "POST", { kind: "import", ...FROM_HISTORY, entity: id });
+  } catch {
+    // Nothing stored yet, or Home Assistant keeps no history
+    return;
+  }
+  if (state.selected !== id || !found.count) return;
+  state.missing = { id, count: found.count, estimated: found.estimated, names: [...new Set(found.fields.map((f) => f.attribute))] };
+  renderEntity();
+}
+
+function missingBar(d) {
+  const { missing } = state;
+  if (missing?.id !== d.id) return null;
+  return note(`Bei ${missing.estimated ? "etwa " : ""}${amountOf(missing.count)} von früher ${missing.names.length === 1 ? "fehlt" : "fehlen"} ${missing.names.join(", ")}. Home Assistant kennt ${missing.names.length === 1 ? "das Attribut" : "die Attribute"} noch.`,
+    button("Nachtragen", async () => {
+      state.missing = null;
+      renderEntity();
+      const { done } = await submit({ kind: "import", ...FROM_HISTORY, entity: d.id });
+      await done;
+    }, "main"),
+    button("Ansehen", () => { state.missing = null; openJob("import", { ...FROM_HISTORY, entity: d.id }); }),
+    button("Nein", () => { state.missing = null; renderEntity(); }));
 }
 
 function offerBar(d) {
@@ -350,12 +382,13 @@ const measured = (d) => d.kind === "number" || (d.kind === null && Boolean(d.uni
 const condenseStart = (d) => (measured(d) ? {} : { method: "equal", seconds: 600 });
 
 function attributesPart(d) {
-  const table = (attributes) => attributes.map(({ name, value: x, on }) => row(name, "", [value(attributeText(x)), toggleSwitch(on, `${name} mit aufzeichnen`, () => setAttribute(d.id, name, !on))], { cls: "attr" }));
+  const table = (attributes) => attributes.map(({ name, value: x, on }) => row(name, "", [value(attributeText(x)), toggleSwitch(on, `${name} mit aufzeichnen`, async () => { await setAttribute(d.id, name, !on); if (!on) offerAttribute(d.id); })], { cls: "attr" }));
   const real = d.attributes.filter((a) => a.on || !a.common), common = d.attributes.filter((a) => !a.on && a.common);
   if (!real.length && !common.length) return null;
   return block("Attribute mit aufzeichnen",
     real.length ? table(real) : el("p", { class: "hint" }, "Diese Entität hat keine zusätzlichen Attribute."),
-    common.length ? el("details", { open: state.common, ontoggle: (event) => { state.common = event.target.open; } }, el("summary", {}, `Technische und übliche Attribute (${common.length})`), table(common)) : null);
+    common.length ? el("details", { open: state.common, ontoggle: (event) => { state.common = event.target.open; } }, el("summary", {}, `Technische und übliche Attribute (${common.length})`), table(common)) : null,
+    missingBar(d) ?? (d.attributes.some((a) => a.on) ? row("Attribute nachtragen", "In schon gespeicherte Werte, aus dem HA-Verlauf oder einer anderen Datenbank", null, { icon: "database-import-outline", go: () => openJob("import", { ...FROM_HISTORY, entity: d.id }) }) : null));
 }
 
 function carePart(d) {
@@ -380,7 +413,7 @@ function carePart(d) {
     state.status?.slug && !d.copy ? el("p", { class: "hint wrap" }, `Direktlink für Dashboards: /app/${state.status.slug}/${d.id}`) : null);
 }
 
-const ACTIONS = { delete: "gelöscht", correct: "korrigiert", numbers: "mit neuer Zahl", map: "mit neuer Zahl", import: "übernommen", condense: "verdichtet", outliers: "Ausreißer entfernt", change: "geändert", drop: "gelöscht, ganze Messreihe" };
+const ACTIONS = { delete: "gelöscht", correct: "korrigiert", numbers: "mit neuer Zahl", map: "mit neuer Zahl", fill: "ergänzt", import: "übernommen", condense: "verdichtet", outliers: "Ausreißer entfernt", change: "geändert", drop: "gelöscht, ganze Messreihe" };
 
 export function journalRow(entry, { name } = {}) {
   const from = formatTime(nsToMs(entry.start)), to = formatTime(nsToMs(entry.end));
