@@ -5,7 +5,7 @@ import { closeJob, JOBS, loadCare, refreshPreview } from "./care.js";
 import { loadValues, select } from "./entity.js";
 import { loadStatusPage } from "./pages.js";
 import { $, state } from "./state.js";
-import { block, button, duration, headline, refill, row, run, toast } from "./ui.js";
+import { block, button, headline, refill, row, run, toast } from "./ui.js";
 import { api, el, formatNumber, formatTime } from "./util.js";
 
 const isActive = (job) => job.state === "running" || job.state === "waiting";
@@ -13,9 +13,13 @@ export const active = () => state.jobs.filter(isActive);
 export const working = () => state.jobs.find((job) => job.state === "running");
 export const titleOf = (job) => [job.title, job.target].filter(Boolean).join(": ");
 
+const lasting = (seconds) => (seconds < 120 ? `${Math.round(seconds)} s` : `${formatNumber(Math.round(seconds / 60))} min`);
+
 function share(job) {
-  if (!job.total) return ["läuft", el("progress", {})];
-  return [`${formatNumber(Math.min(job.done, job.total))} von ${formatNumber(job.total)}`, el("progress", { max: 100, value: Math.min(100, Math.round((job.done / job.total) * 100)) })];
+  const since = job.took >= 5 ? ` seit ${lasting(job.took)}` : "";
+  const step = el("span", { class: "step" }, job.waits ? el("em", {}, `Wartet auf ${job.waits}, macht dann weiter`) : job.step || "\u00a0");
+  if (!job.total) return [`läuft${since}`, el("progress", {}), step];
+  return [`${formatNumber(Math.min(job.done, job.total))} von ${formatNumber(job.total)} ${job.unit === "Stunden" ? "Stunden" : "Werten"}${since && `,${since}`}`, el("progress", { max: 100, value: Math.min(100, Math.round((job.done / job.total) * 100)) }), step];
 }
 // Filled again on its own, so that buttons beside it stay in place
 export const progress = (job) => el("span", { class: "progress", "data-progress": job.id }, share(job));
@@ -113,7 +117,7 @@ const STATES = { done: ["check-circle-outline", "good"], failed: ["alert-circle-
 function overRow(job) {
   const [name, cls] = STATES[job.state] ?? STATES.failed;
   const took = Math.round(job.ended - job.started);
-  const when = `${formatTime(job.ended * 1000).slice(0, 16)}${job.started && took > 0 ? `, ${took < 120 ? duration(took) : `${formatNumber(Math.round(took / 60))} min`}` : ""}`;
+  const when = `${formatTime(job.ended * 1000).slice(0, 16)}${job.started && took > 0 ? `, ${lasting(took)}` : ""}`;
   const made = job.made && state.entities.some((e) => e.id === job.made);
   return row(titleOf(job), [job.error || job.text, el("br"), when], [
     made ? button("Ansehen", () => openEntity(job.made)) : null,

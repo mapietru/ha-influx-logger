@@ -20,6 +20,8 @@ KEEP_DAYS = 30
 BATCH = 5000
 # Whole ranges are replaced, undoing means: put the saved range back
 RANGE_ACTIONS = ("condense", "import", "change", "drop", "map", "fill", "steps")
+# Written into the statistics of Home Assistant, nothing in InfluxDB changes
+EXPORT = "export"
 RUNNING = "running"
 INTERRUPTED = "interrupted"
 
@@ -30,7 +32,7 @@ class Entry:
 
     id: str
     measurement: str
-    action: str  # "delete", "correct", "numbers" or one of RANGE_ACTIONS
+    action: str  # "delete", "correct", "numbers", EXPORT or one of RANGE_ACTIONS
     at: float
     count: int
     start: int
@@ -44,11 +46,13 @@ class Entry:
     # Short text for the log
     note: str = ""
     state: str = ""
+    # What the statistics of Home Assistant need for undo
+    statistic: dict[str, Any] = field(default_factory=dict)
 
     @property
     def whole(self) -> bool:
         """Undone by restoring whole ranges."""
-        return self.action in RANGE_ACTIONS
+        return self.action in (*RANGE_ACTIONS, EXPORT)
 
 
 def _dump(point: Point) -> str:
@@ -221,10 +225,13 @@ class Journal:
     def blocked_by(self, entry: Entry) -> Entry | None:
         """A later intervention in the same range that has to be undone first."""
         for other in self._entries.values():
-            if (
-                other.measurement == entry.measurement
-                and other.id > entry.id
-                and (other.whole or entry.whole)
+            if (other.action == EXPORT) != (entry.action == EXPORT):
+                # They are in different databases
+                continue
+            if other.measurement != entry.measurement or other.id <= entry.id:
+                continue
+            if entry.action == EXPORT or (
+                (other.whole or entry.whole)
                 and other.start <= entry.end
                 and other.end >= entry.start
             ):

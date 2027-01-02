@@ -1,6 +1,7 @@
 """Queue of the jobs, copies of measurements and the list of the largest ones."""
 
 import asyncio
+import time
 
 from conftest import DATABASE, INFLUX_URL, wait_for
 from influx_logger.condense import SLOTS
@@ -445,3 +446,80 @@ async def test_largest_measurements(app, ha, influx):
     assert names[small]["points"] == items[small]["points"]
     # Remembered after a restart
     assert "size_small" in (app.folder / "sizes.json").read_text("utf-8")
+
+
+async def test_progress_counts_values(app, ha, influx):
+    """Not the number of entities: with one of them nothing would move."""
+    first = await sensor(app, ha, "progress_first")
+    await wave(influx, first, 30, step=5)
+    await asyncio.sleep(1.5)
+    job = await start(app, "condense", entity=first, days=1, seconds=300)
+    seen = []
+
+    async def finished():
+        found = await listed(app, job["id"])
+        seen.append(found)
+        return found if found["state"] != "running" else None
+
+    done = await wait_for(finished, 60)
+    assert done["state"] == "done" and done["done"] == done["total"] == 30 * DAY // 5
+    assert done["step"] == "" and done["took"] > 0
+    working = [x["done"] for x in seen if 0 < x["done"] < x["total"]]
+    assert len(set(working)) > 2 and working == sorted(working)
+    steps = {x["step"] for x in seen if x["state"] == "running" and x["step"]}
+    assert steps and all(len(x) == 7 and x[2] == "." for x in steps), steps
+
+    # Several of them: which one, and values again
+    mode = "input_select.progress_mode"
+    for name in (mode, "input_select.progress_other"):
+        await ha.state(name, "a", options=["a", "b"])
+        await app.enable(name)
+    begin = NOW - 30 * DAY * SECOND
+    await write(
+        influx,
+        [
+            f'{tags(mode)} state="{"ab"[i % 2]}" {begin + i * MINUTE}'
+            for i in range(40_000)
+        ],
+    )
+    await asyncio.sleep(1.5)
+    job = await start(app, "steps", entity="", seconds=0)
+    seen.clear()
+    done = await wait_for(finished, 60)
+    assert done["state"] == "done", done
+    assert done["done"] == done["total"] >= 40_000
+    steps = [x["step"] for x in seen]
+    assert any(x.startswith(f"{mode}, ") and " von " in x for x in steps), set(steps)
+
+
+async def test_somebody_else_writes(app, ha, influx):
+    """Switched off here, but the values go on. They are not unused."""
+    entity_id, quiet = "sensor.foreign_on", "sensor.foreign_off"
+    attributes = {"unit_of_measurement": "W", "state_class": "measurement"}
+    for name in (entity_id, quiet):
+        await ha.state(name, 1, **attributes)
+        await app.enable(name)
+    await asyncio.sleep(2)
+    for name in (entity_id, quiet):
+        await app.request("POST", f"entities/{name}/enabled", {"on": False})
+
+    async def found():
+        rows_ = {x["name"]: x["foreign"] for x in await app.get("measurements")}
+        writers = {x["id"]: x["writer"] for x in await app.get("entities")}
+        return [rows_[x] for x in (entity_id, quiet)], [
+            writers[x] for x in (entity_id, quiet)
+        ]
+
+    # Only our own last values
+    assert await found() == ([False, False], ["", ""])
+    later = time.time_ns() + 60 * SECOND
+    await write(
+        influx, [f"{tags(entity_id)} value=5 {later}", f"foreign.x value=1 {later}"]
+    )
+    assert await found() == ([True, False], ["other", ""])
+    assert (await app.get(f"entities/{entity_id}"))["writer"] == "other"
+    plan = await preview(app, "drop", names=[entity_id, quiet, "foreign.x"])
+    assert [x["foreign"] for x in plan["names"]] == [True, False, True]
+    await app.enable(entity_id)
+    assert await found() == ([False, False], ["", ""])
+    await influx.query('DROP MEASUREMENT "foreign.x"')

@@ -59,6 +59,7 @@ const switchRow = (f, key, title, sub) => row(title, sub, toggleSwitch(Boolean(f
 const legendChart = (p, extra = {}) => p.charts?.length && chart({
   series: p.charts.map((c) => ({ step: true, ...c })), from: p.from, to: p.to, name: "Vorschau", ...extra,
 });
+const checkRow = (c) => row(c.text, c.detail, icon(c.ok ? "check-circle-outline" : "alert-circle-outline"), { cls: c.ok === false ? "bad" : c.ok ? "good" : "" });
 const noChart = () => el("p", { class: "none" }, "Für diese Auswahl gibt es keine Kurve.");
 
 // --- part of the chart when condensing ------------------------------------------
@@ -167,7 +168,7 @@ export const JOBS = {
       p.fields?.map((x) => row(x.name, `zum Beispiel ${formatValue({}, typeof x.example === "number" ? x.example : null, String(x.example))}`, value(`${p.estimated ? "etwa " : ""}${amount(x.count)}`))),
     ] : [
       legendChart(p) || noChart(),
-      p.checks?.map((c) => row(c.text, c.detail, icon(c.ok === false ? "alert-circle-outline" : c.ok ? "check-circle-outline" : "alert-circle-outline"), { cls: c.ok === false ? "bad" : c.ok ? "good" : "" })),
+      p.checks?.map(checkRow),
       p.factor_hint ? note(p.factor_hint === 1 ? "Mit dem Faktor 1 passen beide zusammen." : `Mit dem Faktor ${german(p.factor_hint)} passen beide zusammen.`, button("Einsetzen", () => change({ factor: p.factor_hint }), "main")) : null,
     ],
     effect(f, p) {
@@ -271,6 +272,40 @@ export const JOBS = {
       return { ok: true, text: [el("b", {}, `${p.estimated ? "Etwa " : ""}${amount(p.count)} ${p.count === 1 ? "kommt" : "kommen"}${n > 1 ? ` in ${n} Messreihen` : ""} dazu. `), "Vorhandene Werte bleiben, wie sie sind. Eine Sicherung bleibt 30 Tage."] };
     },
   },
+  export: {
+    icon: "chart-timeline-variant", title: "In HA-Statistik schreiben", text: "Ältere Stundenwerte für Dashboards in Home Assistant", go: "Schreiben",
+    start: () => ({ entity: "", days: 0, limit: null, backup: false }),
+    form(f) {
+      loadStatistics(f);
+      const p = state.job.preview, known = new Set(f.statistics);
+      return [
+        pickEntity(f, "Entität", [["", "Bitte wählen"], ...entityOptions((e) => !e.copy && known.has(e.id))], f.statistics?.length ? "Nur Zahlen mit Statistik in Home Assistant" : ""),
+        row("Zeitraum", "Eine Zeile je Stunde, sie bleibt für immer in der HA-Datenbank", picker([["0", "Alles vor Home Assistant"], ["365", "Letzte 12 Monate"], ["730", "Letzte 2 Jahre"], ["1095", "Letzte 3 Jahre"], ["1825", "Letzte 5 Jahre"]], String(f.days), (days) => change({ days: Number(days) }), { id: "job-days" }), { label: "job-days" }),
+        p?.counter ? numberRow(f, "limit", "Größter Zuwachs je Stunde", "Alles darüber gilt als Zählertausch und zählt nicht", "ohne Grenze") : null,
+        p?.backup.fresh ? row("Backup von Home Assistant", `${formatTime(p.backup.at * 1000).slice(0, 16)}, mit Datenbank`, icon("check-circle-outline"), { cls: "good" })
+          : switchRow(f, "backup", "Ich habe ein Backup von Home Assistant", p?.backup.at ? `Das letzte mit Datenbank ist vom ${formatTime(p.backup.at * 1000).slice(0, 16)}` : "Mit Datenbank. Ohne Backup geht es nicht weiter."),
+        el("p", { class: "hint" }, "Gefüllt werden nur die Stunden vor der ersten Statistik von Home Assistant. Was dort schon steht, bleibt. InfluxDB ändert sich nicht."),
+      ];
+    },
+    body: (f) => (f.entity ? { entity: f.entity, days: f.days, limit: f.limit } : "Bitte eine Entität wählen."),
+    order: (f) => ({ entity: f.entity, days: f.days, limit: f.limit, backup: f.backup }),
+    preview: (f, p) => [
+      p.count ? [
+        el("h3", {}, p.counter ? "Summe des Verbrauchs" : "Mittelwerte"),
+        legendChart({ ...p, charts: p.charts.map((c) => ({ ...c, step: false })) }, { unit: p.unit }) || noChart(),
+      ] : null,
+      p.checks.map(checkRow),
+      p.limit_hint ? note(`Ab etwa ${german(p.limit_hint)} ${p.unit ?? ""} je Stunde ist es vermutlich kein Verbrauch mehr.`, button("Als Grenze einsetzen", () => change({ limit: p.limit_hint }), "main")) : null,
+      p.sums.length ? [el("h3", {}, `Zum Vergleich mit eigenen Zahlen${p.unit ? `, in ${p.unit}` : ""}`), bars(p.sums)] : null,
+    ],
+    effect(f, p) {
+      if (!p.fits) return { text: "Die Werte passen nicht zu Home Assistant. Bitte zuerst in InfluxDB angleichen, etwa mit „Zeitraum ändern“." };
+      if (!p.count) return { text: "InfluxDB hat keine Werte aus der Zeit vor der Statistik." };
+      const text = [el("b", {}, `${p.estimated ? "Etwa " : ""}${formatNumber(p.count)} ${p.count === 1 ? "Stunde kommt" : "Stunden kommen"} dazu. `), "30 Tage lang rückgängig zu machen."];
+      if (!p.backup.fresh && !f.backup) return { text: [...text, " Bitte links das Backup bestätigen."] };
+      return { ok: true, text };
+    },
+  },
   outliers: {
     icon: "chart-scatter-plot", title: "Ausreißer suchen", text: "Unmögliche Werte finden und entfernen", go: "Entfernen",
     start: () => ({ entity: "", days: 30, low: null, high: null, jump: null }),
@@ -367,7 +402,7 @@ export const JOBS = {
       const all = state.measurements;
       const line = (m) => el("label", { class: "row" },
         el("input", { type: "checkbox", checked: chosen.has(m.name), onchange: run((event) => change({ names: event.target.checked ? [...f.names, m.name] : f.names.filter((x) => x !== m.name) })) }),
-        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : m.copy ? "Kopie, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)),
+        el("span", { class: "tx" }, el("b", {}, m.name), el("span", {}, `${m.entity ? "wird aufgezeichnet, " : m.copy ? "Kopie, " : m.foreign ? "bekommt noch Werte, " : ""}letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`)),
         m.entity || m.copy || chosen.has(m.name) ? null : button("Behalten", async () => {
           await api("measurements/keep", "POST", { name: m.name, on: true });
           state.measurements = await api("measurements");
@@ -375,7 +410,8 @@ export const JOBS = {
         }, "text", { title: "Schreibt jemand anderes, nie zum Löschen anbieten" }));
       const search = el("input", { id: "job-query", type: "search", value: f.query, placeholder: "Suchen, auch nach aufgezeichneten", "aria-label": "Messreihe suchen", oninput: (event) => { f.query = event.target.value; renderPage(); } });
       if (!all) return el("p", { class: "none" }, "Messreihen werden gelesen.");
-      const found = all.filter((m) => !chosen.has(m.name) && !m.keep && m.name.toLowerCase().includes(words) && (words || !m.entity));
+      const found = all.filter((m) => !chosen.has(m.name) && !m.keep && m.name.toLowerCase().includes(words) && (words || !(m.entity || m.foreign)));
+      const busy = words ? 0 : all.filter((m) => m.foreign && !m.keep && !chosen.has(m.name)).length;
       const kept = all.filter((m) => m.keep);
       return [
         switchRow(f, "backup", "Sicherung behalten", "30 Tage lang rückgängig zu machen. Ohne Sicherung geht es schneller und endgültig."),
@@ -384,6 +420,7 @@ export const JOBS = {
         el("div", { class: "row wide" }, search),
         found.slice(0, 100).map(line), found.length > 100 ? el("p", { class: "hint" }, `${found.length - 100} weitere, bitte suchen.`) : null,
         found.length ? null : el("p", { class: "hint" }, words ? "Nichts gefunden." : "Alle Messreihen gehören zu aufgezeichneten Entitäten."),
+        busy ? el("p", { class: "hint" }, `${busy === 1 ? "1 Messreihe zeichnet" : `${busy} Messreihen zeichnet`} die App nicht auf, ${busy === 1 ? "sie bekommt" : "sie bekommen"} aber noch Werte, etwa von Home Assistant. Sie ${busy === 1 ? "steht" : "stehen"} deshalb nur in der Suche.`) : null,
         kept.length ? [el("h3", {}, "Behalten, vor dem Löschen geschützt"), kept.map((m) => row(m.name, `letzter Wert ${formatTime(nsToMs(m.last)).slice(0, 16)}`, button("Freigeben", async () => {
           await api("measurements/keep", "POST", { name: m.name, on: false });
           state.measurements = await api("measurements");
@@ -392,7 +429,7 @@ export const JOBS = {
       ];
     },
     body: (f) => (f.names.length ? { names: f.names, backup: f.backup, stop: true } : "Wähle Messreihen aus, die weg können."),
-    preview: (f, p) => p.names.map((x) => row(x.name, byMeasurement(x.name) && state.entities.find((e) => e.id === byMeasurement(x.name))?.on ? "Die Aufzeichnung wird dabei ausgeschaltet." : "", value(amount(x.count)))),
+    preview: (f, p) => p.names.map((x) => row(x.name, byMeasurement(x.name) && state.entities.find((e) => e.id === byMeasurement(x.name))?.on ? "Die Aufzeichnung wird dabei ausgeschaltet." : x.foreign ? "Bekommt noch Werte und entsteht sofort wieder neu, solange dort jemand schreibt." : "", value(amount(x.count)))),
     effect(f, p) {
       if (f.backup && !p.space) return { text: "Für die Sicherung ist zu wenig Platz. Ohne Sicherung ginge es." };
       const n = p.names.length;
@@ -415,11 +452,14 @@ function csvRows(f) {
   ];
 }
 
+function loadStatistics(f) {
+  if (f.statistics) return;
+  f.statistics = [];
+  run(async () => { f.statistics = (await api("statistics")).map((x) => x.id); renderPage(); })();
+}
+
 function statisticRows(f) {
-  if (!f.statistics) {
-    f.statistics = [];
-    run(async () => { f.statistics = (await api("statistics")).map((x) => x.id); renderPage(); })();
-  }
+  loadStatistics(f);
   return nameRow(f, "statistic", "Quelle", "Stundenwerte aus Home Assistant", f.statistics, "die des Ziels");
 }
 
@@ -469,7 +509,11 @@ export function openJob(kind, form = {}) {
   const old = state.job;
   if (kind === "held" || kind === "queue") state.job = { kind };
   // A job that was not started keeps its form
-  else if (old?.kind === kind && !Object.keys(form).length) return go("care");
+  else if (old?.kind === kind && !Object.keys(form).length) {
+    // On a phone it was closed, so it has to open again
+    old.shown = false;
+    return go("care");
+  }
   else state.job = { kind, form: { ...JOBS[kind].start(), ...form }, preview: null, error: "", request: 0, from: state.page === "list" ? state.selected : null };
   run(() => go("care"))();
   if (kind !== "held" && kind !== "queue") plan(0);

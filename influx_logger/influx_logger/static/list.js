@@ -147,13 +147,16 @@ function cached(key, content, make) {
   return node;
 }
 
+// Switched off here, but somebody else goes on
+const writerText = { ha: "HA schreibt noch, ", other: "bekommt noch Werte, " };
+
 function entityRow(entity) {
   const selected = entity.id === state.selected, points = entity.on ? state.sparks[entity.id] : null;
   const sub = state.view.group === "area" ? entity.id : [entity.area, entity.id].filter(Boolean).join(" · ");
   return cached(entity.id, [entity, selected, points, sub], () => el("div", { class: `ent ${selected ? "cur" : ""}` },
     entity.copy ? el("span", { class: "nosw" }, icon("content-copy")) : toggleSwitch(entity.on, `${entity.name} aufzeichnen`, () => toggle(entity)),
     el("button", { type: "button", class: "eb", "data-id": entity.id, title: [entity.name, place(entity), entity.id].filter(Boolean).join("\n"), onclick: run(() => select(entity.id)) },
-      el("span", { class: "tx" }, el("b", {}, entity.name), el("span", {}, entity.renamed ? el("em", {}, "umbenannt, ") : null, sub)),
+      el("span", { class: "tx" }, el("b", {}, entity.name), el("span", {}, entity.renamed ? el("em", {}, "umbenannt, ") : null, entity.writer ? el("em", {}, writerText[entity.writer]) : null, sub)),
       el("span", { class: "v" }, el("span", { class: "cut" }, entity.copy ? (entity.copy.done ? "" : "unvollständig") : formatState(entity)), spark(points)))));
 }
 
@@ -183,7 +186,7 @@ function attributeRow(entity, { name, value, on }) {
 export async function toggle(entity) {
   const on = !entity.on;
   await api(`entities/${encoded(entity.id)}/enabled`, "POST", { on });
-  toast(on ? `${entity.name} wird aufgezeichnet.` : `${entity.name} wird nicht mehr aufgezeichnet. Alle Werte bleiben.`);
+  toast(on ? `${entity.name} wird aufgezeichnet.` : `${entity.name} wird nicht mehr aufgezeichnet. Alle Werte bleiben.${state.status?.twin ? " Steht sie auch in der InfluxDB-Integration, schreibt Home Assistant weiter." : ""}`);
   await loadEntities();
   // The moment to choose attributes and to see what will be written
   if (on) await select(entity.id);

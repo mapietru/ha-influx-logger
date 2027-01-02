@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from test_live_care import DAY, HOUR, NOW, OTHER, SECOND, rows, tags, write
 from test_live_care import connected as connected
+from test_live_export import meter, stored
 
 playwright = pytest.importorskip("playwright.async_api")
 expect = playwright.expect
@@ -807,7 +808,7 @@ async def test_equal_values(page, app, influx, ha):
 
 async def test_keep_measurement(page, app, influx):
     name = f"ui.fremd_{page.device}"
-    await write(influx, [f"{name} value=1 {NOW}"])
+    await write(influx, [f"{name} value=1 {NOW - 3 * DAY * SECOND}"])
     await job(page, "Messreihen löschen")
     await page.click(f"#main label:has-text('{name}') button:text-is('Behalten')")
     line = page.locator(f"#main div.row:has-text('{name}')")
@@ -1175,3 +1176,105 @@ async def test_home_assistant_writes_too(page, app, data):
     await page.reload()
     await entity(page, "Pumpe Leistung")
     await expect(warning).to_have_count(0)
+
+
+async def test_statistics_of_home_assistant(page, app, ha, influx):
+    """Older hours of a counter, with the backup that is needed."""
+    entity_id, name = f"sensor.ui_export_{page.device}", f"Zähler {page.device}"
+    old = await meter(
+        app, ha, influx, f"ui_export_{page.device}", lambda h: 500 + h * 1.5,
+        days=100, friendly_name=name,
+    )  # fmt: skip
+    assert old == entity_id
+    there = await stored(ha, entity_id)
+    await page.reload()
+    await entity(page, name)
+    await page.click("#main .row:has-text('In HA-Statistik schreiben')")
+    await expect(page.locator("#main h1")).to_have_text("In HA-Statistik schreiben")
+    await expect(page.locator("#job-entity")).to_have_attribute("data-value", entity_id)
+    await expect(page.locator("#main .plot path")).to_have_count(2)
+    await expect(page.locator("#main")).to_contain_text(
+        "Zum Vergleich mit eigenen Zahlen"
+    )
+    await expect(page.locator("#jobbar")).to_contain_text("2.352 Stunden kommen dazu")
+    backup = page.locator("#main .switch")
+    if await backup.count():
+        await expect(page.locator("#jobbar")).to_contain_text("Backup bestätigen")
+        await expect(page.locator("#job-go")).to_be_disabled()
+        await backup.click()
+    await expect(page.locator("#job-go")).to_be_enabled()
+    await fits(page)
+    if folder := os.environ.get("SHOTS"):
+        await page.screenshot(path=f"{folder}/export_{page.device}.png", full_page=True)
+    await page.fill("#job-limit", "0,5")
+    await page.keyboard.press("Tab")
+    await expect(page.locator("#main")).to_contain_text("Über dem größten Zuwachs")
+    await page.fill("#job-limit", "")
+    await page.keyboard.press("Tab")
+    await expect(page.locator("#main")).not_to_contain_text("Über dem größten Zuwachs")
+    await confirm(page, "Stunden kommen dazu")
+    await expect(page.locator("#jobbar")).to_contain_text("2.352 Stunden ab")
+    assert len(await stored(ha, entity_id)) == 2352 + len(there)
+    if page.device == "phone":
+        await page.click("#main .back")
+    await expect(page.locator("#side .log").first).to_contain_text("2.352 Stunden nach")
+    if page.device == "phone":
+        await page.click("#side .row:has(b:text-is('In HA-Statistik schreiben'))")
+    await undo(page)
+    assert await stored(ha, entity_id) == there
+
+
+async def test_progress_tells_more(page, app, data):
+    """Values, the present step, the time, and that the database is away."""
+    job_ = {
+        "id": "1", "kind": "condense", "title": "Werte verdichten", "target": "Ventil",
+        "state": "running", "done": 120000, "total": 414000, "unit": "Werte",
+        "step": "Ventil Bad, 3 von 12, 03.2026", "waits": "", "took": 185, "created": 1,
+        "started": 1, "ended": 0, "text": "", "error": "", "entry": "", "made": "",
+    }  # fmt: skip
+
+    async def jobs(route):
+        body = {"job": job_, "jobs": [job_], "background": [], "planned": None}
+        await route.fulfill(json=body)
+
+    await page.route("**/api/job", jobs)
+    await page.reload()
+    await area(page, "care")
+    await page.click("#side .row.queue")
+    progress = page.locator("#main .progress")
+    await expect(progress).to_contain_text("120.000 von 414.000 Werten, seit 3 min")
+    await expect(progress).to_contain_text("Ventil Bad, 3 von 12, 03.2026")
+    await fits(page)
+    if folder := os.environ.get("SHOTS"):
+        await page.screenshot(path=f"{folder}/progress_{page.device}.png")
+    job_["waits"] = "InfluxDB"
+    await expect(progress).to_contain_text("Wartet auf InfluxDB, macht dann weiter")
+    await page.unroute("**/api/job")
+
+
+async def test_somebody_else_goes_on(page, app, influx, data):
+    """A mark in the list and on the page, and nothing that looks unused."""
+    entity_id = "sensor.ui_other"
+    await app.enable(entity_id)
+    await app.request("POST", f"entities/{entity_id}/enabled", {"on": False})
+    later = (NOW // SECOND + 2 * 3600) * SECOND
+    await write(influx, [f"{tags(entity_id)} value=5 {later}"])
+    assert [x["foreign"] for x in await app.get("measurements") if x["name"] == entity_id]
+    await page.reload()
+    await entity(page, "Zweiter Sensor", everything=True)
+    await expect(
+        page.locator(".warn:has-text('bekommt aber noch Werte')")
+    ).to_be_visible()
+    await expect(page.locator("#rows .ent")).to_contain_text(["bekommt noch Werte"])
+    await fits(page)
+    await job(page, "Messreihen löschen")
+    hint = page.locator("#main .hint:has-text('zeichnet die App nicht auf')")
+    await expect(hint).to_be_visible()
+    await expect(page.locator(f"#main label:has-text('{entity_id}')")).to_have_count(0)
+    await page.fill("#job-query", "ui_other")
+    line = page.locator(f"#main label:has-text('{entity_id}')")
+    await expect(line).to_contain_text("bekommt noch Werte")
+    await line.locator("input").check()
+    await expect(page.locator("#main")).to_contain_text("entsteht sofort wieder neu")
+    await fits(page)
+    await influx.query(f'DROP MEASUREMENT "{entity_id}"')

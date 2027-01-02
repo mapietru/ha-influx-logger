@@ -240,6 +240,8 @@ path.c2 { stroke: var(--c2); }
 .sized .r { flex: none; flex-wrap: nowrap; }
 .sized .size { min-width: 62px; }
 .sized .btn { min-width: 92px; }
+.progress .step { display: block; margin-top: 4px; color: var(--sub); font-size: 12px; overflow-wrap: anywhere; }
+.progress .step em { color: var(--warn); font-style: normal; }
 progress { display: block; width: 100%; height: 6px; margin-top: 5px; accent-color: var(--c1); }
 .log .r { max-width: none; flex: none; }
 

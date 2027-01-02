@@ -432,7 +432,8 @@ async def test_job_survives_an_outage_and_a_cancel(app, ha, influx):
     await asyncio.sleep(1)
     await app.influx.unplug()
     await asyncio.sleep(3)
-    assert (await app.get("job"))["job"]["state"] == "running"
+    waiting = (await app.get("job"))["job"]
+    assert (waiting["state"], waiting["waits"]) == ("running", "InfluxDB")
     await app.influx.plug()
     found = await wait_for(over, 90)
     assert found["state"] in ("done", "failed"), found
@@ -550,7 +551,7 @@ async def test_drop_measurements(app, ha, influx):
     before = await rows(influx, 'alt \\"neu\\", a=b'), await rows(influx, entity_id)
     names = [odd, entity_id]
     plan = await preview(app, "drop", names=names)
-    assert plan["names"][0] == {"name": odd, "count": 20}
+    assert plan["names"][0] == {"name": odd, "count": 20, "foreign": False}
     assert plan["space"] is True
     await job(app, "drop", names=names, stop=True)
     assert not {odd, entity_id} & {m["name"] for m in await app.get("measurements")}

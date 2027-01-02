@@ -197,7 +197,7 @@ export function spark(points) {
 export function bars(items) {
   const most = Math.max(1, ...items.map((item) => item.count));
   return el("div", { class: "bars" }, items.map(({ name, count, go }) => el(go ? "button" : "div", { class: "hb", type: go ? "button" : null, onclick: go ? run(go) : null },
-    el("span", { class: "cut", title: name }, name), el("span", {}, el("i", { style: `width:${(count / most) * 100}%` })), el("b", {}, formatNumber(count)))));
+    el("span", { class: "cut", title: name }, name), el("span", {}, el("i", { style: `width:${Math.max(0, (count / most) * 100)}%` })), el("b", {}, formatNumber(count)))));
 }
 
 export function hourBars(hours) {

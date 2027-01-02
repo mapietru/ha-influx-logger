@@ -70,6 +70,10 @@ DOWN_SECONDS = 60
 # Entities that are unavailable for longer are mentioned on the status page
 UNAVAILABLE_HOURS = 24
 WATCH_SECONDS = 60
+# Look again which measurements get values from somebody else
+FOREIGN_SECONDS = 300
+# Values that were on their way when an entity was switched off
+OWN_SECONDS = 10
 SPARK_SECONDS = 300
 SPARK_SLOT = 1800
 SIZE_SECONDS = 3600
@@ -185,6 +189,10 @@ class Service:
         self._problem_sent = (0.0, "")
         # Host of the same database, if Home Assistant writes into it as well
         self.twin = ""
+        # Measurements that get values, but not from this app
+        self.foreign: set[str] = set()
+        self._foreign_at = 0.0
+        self._begun = time.time()
         self._label_lock = asyncio.Lock()
         # Newest point per measurement at start, None until the database answers
         self._anchors: dict[str, tuple[int, Any]] | None = None
@@ -562,7 +570,12 @@ class Service:
             record["reg_id"] = entry["id"]
         if not on:
             self.loggers.pop(entity_id, None)
+            record["off"] = time.time()
+            # Soon look who goes on writing
+            self._foreign_at = 0.0
             return
+        record.pop("off", None)
+        self.foreign.discard(self.settings.measurement(entity_id))
         # Home Assistant now has an entity with the name of a copy
         record.pop("copy", None)
         record.pop("like", None)
@@ -835,6 +848,12 @@ class Service:
                     await self._find_silent()
                     with contextlib.suppress(HomeAssistantError):
                         await self._find_twin()
+                    if (
+                        self.writer.connected
+                        and time.time() - self._foreign_at > FOREIGN_SECONDS
+                    ):
+                        with contextlib.suppress(InfluxError):
+                            await self.find_foreign()
                 await self._send_problem()
             except HomeAssistantError as err:
                 _LOGGER.warning("Monitoring not possible: %s", err)
@@ -851,6 +870,39 @@ class Service:
                 and database == self.settings.connection.database
             ):
                 self.twin = host.rstrip(")")
+
+    async def find_foreign(self) -> dict[str, int]:
+        """Who gets values from somebody else? Returns the newest time of all."""
+        newest = await self.influx.newest()
+        own = {x.measurement for x in self.loggers.values()}
+        limit = time.time() - RECENT_SECONDS
+        since: dict[str, float] = {}
+        for entity_id, record in self.settings.entities.items():
+            if record.get("on"):
+                continue
+            # The last values may be our own
+            before = record.get("off", self._begun if "since" in record else 0)
+            name = self.settings.measurement(entity_id)
+            since[name] = max(since.get(name, 0), before + OWN_SECONDS)
+        copies = self.care.copies.visible()
+        self.foreign = {
+            name
+            for name, ts in newest.items()
+            if name not in own
+            and name not in copies
+            and ts / SECOND > max(limit, since.get(name, 0))
+        }
+        self._foreign_at = time.time()
+        return newest
+
+    def foreign_writer(self, entity_id: str) -> str:
+        """Who else writes an entity that is switched off here."""
+        if (
+            self.settings.entities.get(entity_id, {}).get("on")
+            or self.settings.measurement(entity_id) not in self.foreign
+        ):
+            return ""
+        return "ha" if self.twin else "other"
 
     async def _find_silent(self) -> None:
         limits = {
@@ -959,6 +1011,7 @@ class Service:
                 entity_id,
             )
         if self.twin:
+            count = sum(1 for x in self.states if self.foreign_writer(x))
             add(
                 "twin",
                 "Home Assistant schreibt auch selbst in"
@@ -966,7 +1019,17 @@ class Service:
                 f"Die InfluxDB-Integration ist noch aktiv (Server {self.twin}). Zum"
                 " Umstieg ist das in Ordnung, Werte stehen nicht doppelt da. Was die App"
                 " weglässt, rundet oder zurückhält, schreibt Home Assistant aber"
-                " trotzdem. Danach die Integration dort ausschalten.",
+                " trotzdem."
+                + (
+                    f" {count} Entitäten sind in der App ausgeschaltet und bekommen von"
+                    " dort weiter Werte."
+                    if count > 1
+                    else " Eine Entität ist in der App ausgeschaltet und bekommt von dort"
+                    " weiter Werte."
+                    if count
+                    else ""
+                )
+                + " Danach die Integration dort ausschalten.",
                 False,
             )
         if self.held.items:
@@ -1255,6 +1318,7 @@ class Service:
                     "device_class": attributes.get("device_class"),
                     "on": bool(record.get("on")),
                     "renamed": bool(record.get("renamed_from")),
+                    "writer": self.foreign_writer(entity_id),
                     # Attributes are chosen for nearly every entity, that says nothing
                     "own": sorted(record.get("rules", {}).keys() - {"attributes"}),
                     **self._place(entity_id),
@@ -1282,6 +1346,7 @@ class Service:
             "device_class": attributes.get("device_class"),
             "on": False,
             "renamed": False,
+            "writer": "",
             "own": [],
             **self._place(name),
             "recent": 0,
@@ -1330,6 +1395,7 @@ class Service:
             "mappable": kind == "text"
             or (kind != "number" and domain not in TWO_STATE_DOMAINS and bool(numbers)),
             "on": bool(record.get("on")),
+            "writer": self.foreign_writer(entity_id),
             "has_label": entity_id in self._registry,
             "measurement": self.settings.measurement(entity_id),
             "renamed_from": record.get("renamed_from"),

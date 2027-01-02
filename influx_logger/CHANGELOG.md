@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.8.0
+
+**Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie
+sie sind. Kein Auftrag startet von selbst.
+
+Neu
+
+- In HA-Statistik schreiben: Ältere Werte aus InfluxDB kommen als Stundenwerte in die
+  Langzeitstatistik von Home Assistant, für Energie-Dashboard und Statistik-Karten. Zähler laufen
+  ohne Sprung weiter, auch nach einem Zählertausch. Gefüllt wird nur die Zeit vor der ersten
+  Statistik, mit Vorschau und Rückgängig. Nötig ist ein Backup von Home Assistant
+- Aufgaben zeigen den Fortschritt in Werten, dazu Monat, Entität und Laufzeit, und ob der Auftrag
+  gerade auf InfluxDB oder Home Assistant wartet
+- „HA schreibt noch“ bei Entitäten, die in der App ausgeschaltet sind und trotzdem weiter Werte
+  bekommen
+
+Geändert
+
+- Messreihen löschen: Reihen, die noch Werte bekommen, gelten nicht mehr als unbenutzt
+
+Behoben
+
+- Handy: Ein schon begonnener Auftrag ließ sich aus der Liste nicht wieder öffnen
+
 ## 0.7.0
 
 **Vor dem Update ein Backup der App anlegen.** Einstellungen und gespeicherte Werte bleiben, wie

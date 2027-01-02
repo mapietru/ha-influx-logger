@@ -37,6 +37,10 @@ class HomeAssistantError(Exception):
     """A request to Home Assistant failed."""
 
 
+class NotConnected(HomeAssistantError):
+    """No answer, maybe there is one later."""
+
+
 def to_ns(value: str) -> int:
     """ISO time to nanoseconds without rounding errors."""
     moment = datetime.fromisoformat(value)
@@ -92,7 +96,7 @@ class HomeAssistant:
         self._socket = None
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(HomeAssistantError("Verbindung getrennt"))
+                future.set_exception(NotConnected("Verbindung getrennt"))
         self._pending.clear()
         if was_connected:
             self._on_disconnect()
@@ -145,12 +149,12 @@ class HomeAssistant:
         # Requests that still wait would otherwise hang until their timeout
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(HomeAssistantError("Verbindung getrennt"))
+                future.set_exception(NotConnected("Verbindung getrennt"))
 
     async def command(self, kind: str, **data: Any) -> Any:
         """Send a WebSocket command and wait for its result."""
         if self._socket is None or self._socket.closed:
-            raise HomeAssistantError("Home Assistant ist nicht verbunden")
+            raise NotConnected("Home Assistant ist nicht verbunden")
         number = next(self._ids)
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[number] = future
@@ -158,7 +162,7 @@ class HomeAssistant:
             await self._socket.send_json({"id": number, "type": kind, **data})
             return await asyncio.wait_for(future, 60)
         except (TimeoutError, ConnectionError) as err:
-            raise HomeAssistantError("Home Assistant antwortet nicht") from err
+            raise NotConnected("Home Assistant antwortet nicht") from err
         finally:
             self._pending.pop(number, None)
 

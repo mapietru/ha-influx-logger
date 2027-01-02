@@ -41,7 +41,9 @@ Reihen.
 1. Backup der Datenbank anlegen.
 2. In der App unter **Vorgaben** diese Datenbank eintragen und die Entitäten einschalten.
 3. Beide ein paar Tage parallel laufen lassen. Werte stehen nicht doppelt da, beide schreiben
-   denselben Punkt. **Status** weist darauf hin, solange Home Assistant mitschreibt.
+   denselben Punkt. **Status** weist darauf hin, solange Home Assistant mitschreibt. Ist eine
+   Entität in der App ausgeschaltet, steht bei ihr **HA schreibt noch**. Abstellen lässt sich das
+   nur in Home Assistant.
 4. Die Integration in Home Assistant ausschalten und dort auch den Abschnitt `influxdb:` aus der
    Konfiguration nehmen.
 5. Für die Zeit davor bei Bedarf **Zahlen zu Texten** und **Stufen ergänzen** starten.
@@ -187,6 +189,7 @@ her.
 | Alte Werte verdichten | Mittelwerte bilden oder gleiche Werte entfernen, einmal oder künftig jede Nacht |
 | Zahlen zu Texten | Allen gespeicherten Texten einer Reihe eine Zahl geben, auch einem Datum |
 | Stufen ergänzen | Alte Zustände ohne schräge Linien: der alte Zustand kommt vor jeder Änderung noch einmal dazu |
+| In HA-Statistik schreiben | Ältere Stundenwerte für Energie-Dashboard und Statistik-Karten in Home Assistant |
 | Ausreißer suchen | Unmögliche Werte finden und entfernen: zu klein, zu groß, kurze Sprünge, gefallene Zähler |
 | Zeitraum ändern | Alle Werte einer Zeit löschen, auf einen Wert setzen oder umrechnen |
 | Messreihe kopieren | Zum gefahrlosen Ausprobieren, das Original bleibt |
@@ -204,6 +207,9 @@ in der Datenpflege zeigt, was läuft, was wartet und was die letzten Aufträge e
 das nächtliche Verdichten.
 
 - **Streichen** nimmt einen wartenden Auftrag heraus, **Abbrechen** beendet den laufenden.
+- Der laufende Auftrag zeigt, wie viele Werte er durch hat, bei welchem Monat und welcher Entität er
+  ist und wie lange er schon läuft. Ist InfluxDB oder Home Assistant kurz weg, wartet er und macht
+  dann weiter.
 - Jeder Auftrag schaut beim Start noch einmal nach, was dann in der Datenbank steht. Schlägt einer
   fehl, laufen die anderen weiter.
 - Wird die App beendet, starten wartende Aufträge danach nicht von selbst. Sie stehen als nicht
@@ -288,6 +294,36 @@ und aus Ventil zu, Ventil auf wird eine Schräge über Stunden. Der Auftrag erg�
 - Texte ohne Zahl zeichnet Grafana nicht. Die Vorschau weist darauf hin, dann hilft **Zahlen zu
   Texten**, vorher oder nachher.
 
+### In HA-Statistik schreiben
+
+Home Assistant hebt Einzelwerte nur etwa 10 Tage auf, seine Statistik mit einem Wert je Stunde
+dagegen für immer. Sie beginnt aber erst mit dem Tag, an dem es die Entität gab. Der Auftrag füllt
+die Zeit davor mit den Werten aus InfluxDB. Danach reichen Energie-Dashboard und Statistik-Karten
+genauso weit zurück.
+
+- **Backup:** Ohne Backup von Home Assistant mit Datenbank geht es nicht. Eines aus den letzten
+  24 Stunden erkennt die App selbst, sonst bestätigst du es.
+- **Welche Entitäten:** nur Zahlen, zu denen Home Assistant schon eine Statistik führt, also mit
+  `state_class`. Texte, Schalter und Richtungen in Grad gehen nicht.
+- **Was sich ändert:** Nur Stunden vor der ersten Statistik kommen dazu. Der Verbrauch je Stunde,
+  Tag und Monat, den Home Assistant schon kennt, bleibt. Einzige Ausnahme ist seine allererste
+  Stunde: Sie war unvollständig und bekommt ihren ganzen Verbrauch.
+- **Messwerte** bekommen Mittelwert nach Zeit, Min und Max. Pausen ab 3 Stunden bleiben leer.
+- **Zähler** bekommen Stand und Summe. Beginnt ein Zähler neu, etwa nach einem Tausch oder jeden Tag
+  um Mitternacht, läuft die Summe ohne Sprung weiter. Weil die Jahre davor mitzählen, wird die Summe
+  insgesamt höher. Kurze falsche Werte wie eine 0 werden
+  ausgelassen. Beides steht in der Vorschau.
+- **Größter Zuwachs je Stunde:** Hat ein neuer Zähler einen höheren Stand als der alte, sieht das wie
+  ein riesiger Verbrauch aus. Die Vorschau weist darauf hin, und mit dieser Grenze zählt er nicht mit.
+- **Vergleich:** Die App prüft an den Stunden, die beide kennen, ob die Werte und die Einheit
+  passen. Wh und kWh rechnet sie um. Passt es nicht, schreibt sie nichts.
+- **Platz:** rund 8.800 Zeilen je Entität und Jahr, und zwar für immer. Also nur, was du im Dashboard
+  brauchst.
+
+Die App benutzt dafür die Befehle von Home Assistant und greift nicht selbst auf dessen Datenbank
+zu. Rückgängig löscht die Stunden wieder und stellt die Summen zurück, 30 Tage lang. Danach hilft
+nur das Backup.
+
 ### Messreihe kopieren
 
 Kopiert eine Messreihe mit allen Feldern und Tags unter einem neuen Namen in dieselbe Datenbank,
@@ -303,7 +339,9 @@ Regeln haben sie keine. Sie brauchen in InfluxDB so viel Platz wie das Original.
 
 ### Messreihen löschen
 
-Hier stehen auch Reihen, die nicht aufgezeichnet werden. Reihen anderer Programme lassen sich mit
+Hier stehen Reihen, die nicht aufgezeichnet werden. Bekommt eine davon in den letzten 24 Stunden noch
+Werte, etwa von Home Assistant selbst, steht sie nur in der Suche, denn sie ist nicht unbenutzt.
+Reihen anderer Programme lassen sich mit
 **Behalten** schützen. Sie gelten dann nicht mehr als unbenutzt und lassen sich erst nach
 **Freigeben** löschen.
 

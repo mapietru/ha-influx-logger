@@ -44,6 +44,7 @@ gegen die aktuelle Version und die Beta von Home Assistant.
 | `jobs.py` | Warteschlange der Aufträge |
 | `copies.py` | Kopien von Messreihen |
 | `sources.py`, `fill.py`, `condense.py` | Quellen zum Übernehmen, Attribute nachtragen, Verdichten |
+| `export.py`, `hours.py` | Stundenwerte für die Statistik von Home Assistant |
 | `steps.py` | Stufen für alte Zustände, Ausfälle erkennen |
 | `guard.py`, `held.py` | Fehlwerte erkennen und zurückhalten |
 | `overview.py` | Stundenwerte für schnelle lange Graphen |

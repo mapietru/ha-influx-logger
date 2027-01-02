@@ -659,6 +659,40 @@ class InfluxV1:
             row[0]: (float(row[1]), float(row[2])) for row in rows if row[1] is not None
         }
 
+    async def hourly(
+        self, measurement: str, what: str, start: int, end: int, shift: int = 0
+    ) -> list[list[Any]]:
+        """One row per hour. shift: nanoseconds the hours begin later."""
+        hour = 3600 * 10**9
+        parts = max(1, (end - start) // (365 * DAY_NS) + 1)
+        size = ((end - start) // parts // hour + 1) * hour
+        begin = (start - shift) // hour * hour + shift
+        rows: list[list[Any]] = []
+        while begin <= end:
+            until = min(end, begin + size - 1)
+            answer = await self.query(
+                f"SELECT {what} FROM {ident(measurement)}"
+                f" WHERE {self._range(max(start, begin), until)}"
+                f" GROUP BY time(1h,{int(shift)}ns) fill(none)",
+                patient=True,
+            )
+            for series in answer[0].get("series", []):
+                rows += [[row[0] - shift, *row[1:]] for row in series["values"]]
+            begin = until + 1
+        return rows
+
+    async def largest_rise(
+        self, measurement: str, name: str, start: int, end: int
+    ) -> float:
+        """Most that a number grows from one point to the next."""
+        results = await self.query(
+            f"SELECT max(d) FROM (SELECT difference({ident(name)}) AS d"
+            f" FROM {ident(measurement)} WHERE {self._range(start, end)})",
+            patient=True,
+        )
+        series = results[0].get("series")
+        return float(series[0]["values"][0][1] or 0) if series else 0.0
+
     async def texts(self, measurement: str, name: str, limit: int) -> list[Any]:
         """Different texts or numbers of a field."""
         answer = await self.query(

@@ -22,13 +22,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .condense import CARRY_NS, DISTANCES, SLOTS, Condenser, Thinner
 from .copies import Copies
 from .errors import NotPossible
+from .export import Exports
 from .fill import TOLERANCE_NS, Filler, field_names
 from .guard import is_counter
-from .ha import to_ns
+from .ha import HomeAssistantError, NotConnected, to_ns
 from .influx_v1 import InfluxError, InfluxUnreachable, InfluxV1, ident
 from .influx_v1 import text as quoted
 from .jobs import CANCELLED, FAILED, Job, Queue
-from .journal import Entry, JournalWriter
+from .journal import EXPORT, Entry, JournalWriter
 from .lineproto import Point, single_line, to_line
 from .rules import (
     FIELD_BOOL,
@@ -261,6 +262,12 @@ def _decimal(data: dict[str, Any], key: str, default: float | None) -> float | N
     return float(value)
 
 
+def waits(job: Job | None, server: str) -> None:
+    """Show what a job is waiting for."""
+    if job:
+        job.waits = server
+
+
 class Care:
     """Runs the jobs."""
 
@@ -274,7 +281,10 @@ class Care:
         self._csv: tuple[tuple[Any, ...], CsvFile, MemorySource] | None = None
         self.queue = Queue(data / "jobs.json", self._work, service.spawn)
         self.copies = Copies(service, self)
+        self.exports = Exports(service, self)
         self._rules_day = ""
+        # The task in which the jobs run
+        self._worker: asyncio.Task[Any] | None = None
         # Database, range, when it was searched, result
         self._outages: tuple[list[str], int, int, float, list[Gap] | None] | None = None
 
@@ -292,6 +302,11 @@ class Care:
         """Is a job at work?"""
         return self.queue.running
 
+    @property
+    def working(self) -> bool:
+        """Is this called by the present job, and not by a preview beside it?"""
+        return self._worker is not None and asyncio.current_task() is self._worker
+
     def status(self) -> dict[str, Any] | None:
         """The present or the last job."""
         return asdict(self.job) if self.job else None
@@ -300,7 +315,11 @@ class Care:
         """Everything for the list of jobs."""
         return {
             "job": self.status(),
-            "jobs": [asdict(job) for job in self.queue.jobs],
+            "jobs": [
+                # The clock of the browser can be different
+                asdict(job) | {"took": (job.ended or time.time()) - job.started}
+                for job in self.queue.jobs
+            ],
             "background": self._service.background(),
             "planned": self._planned(),
         }
@@ -328,6 +347,7 @@ class Care:
             "drop": self._preview_drop,
             "map": self._preview_map,
             "steps": self._preview_steps,
+            EXPORT: self.exports.preview,
             "copy": self.copies.preview,
         }
         return await previews[data["kind"]](data)
@@ -342,6 +362,7 @@ class Care:
             "drop": "Messreihen löschen",
             "map": "Zahlen zu Texten",
             "steps": "Stufen ergänzen",
+            EXPORT: "In HA-Statistik schreiben",
             "copy": "Messreihe kopieren",
             "undo": "Rückgängig machen",
             "rules": RULES_TITLE,
@@ -382,10 +403,12 @@ class Care:
             "drop": self._run_drop,
             "map": self._run_map,
             "steps": self._run_steps,
+            EXPORT: self.exports.run,
             "copy": self.copies.run,
             "undo": self._run_undo,
             "rules": self._run_rules,
         }
+        self._worker = asyncio.current_task()
         try:
             async with self._service.edit_lock:
                 job.text = await runs[job.kind](job, data)
@@ -401,6 +424,8 @@ class Care:
             job.state, job.error = FAILED, str(err)
         except InfluxError as err:
             job.state, job.error = FAILED, f"InfluxDB: {err}"
+        except HomeAssistantError as err:
+            job.state, job.error = FAILED, f"Home Assistant: {err}"
         except Exception as err:
             _LOGGER.exception("%s failed", job.title)
             job.state, job.error = FAILED, f"Unerwarteter Fehler: {err}"
@@ -417,14 +442,22 @@ class Care:
             raise Cancelled
 
     async def patiently(self, call: Callable[..., Awaitable[Any]], *args: Any) -> Any:
-        """Wait for the database instead of giving up in the middle of a job."""
-        for delay in PATIENCE:
-            try:
-                return await call(*args)
-            except InfluxUnreachable as err:
-                _LOGGER.warning("Job waits for InfluxDB: %s", err)
-            await asyncio.sleep(delay)
-        return await call(*args)
+        """Wait for a server instead of giving up in the middle of a job."""
+        job = self.job if self.working else None
+        try:
+            for delay in PATIENCE:
+                try:
+                    return await call(*args)
+                except InfluxUnreachable as err:
+                    waits(job, "InfluxDB")
+                    _LOGGER.warning("Job waits for InfluxDB: %s", err)
+                except NotConnected as err:
+                    waits(job, "Home Assistant")
+                    _LOGGER.warning("Job waits for Home Assistant: %s", err)
+                await asyncio.sleep(delay)
+            return await call(*args)
+        finally:
+            waits(job, "")
 
     async def _write(self, points: list[Point]) -> None:
         self._influx.touch_points(points)
@@ -445,7 +478,7 @@ class Care:
                 f" Platz (frei: {free // 1_000_000} MB)."
             )
 
-    async def _finish(self, copy: JournalWriter, error: BaseException | None) -> None:
+    async def finish(self, copy: JournalWriter, error: BaseException | None) -> None:
         """After an error everything is put back at once."""
         entry = copy.commit()
         if error is None:
@@ -460,6 +493,8 @@ class Care:
     async def restore(self, entry: Entry, job: Job | None = None) -> int:
         """Put back what an entry of the log has saved."""
         journal, influx = self._service.journal, self._influx
+        if entry.action == EXPORT:
+            return await self.exports.take_back(entry)
         if entry.tag:
             await self.patiently(influx.delete_tagged, entry.measurement, entry.tag)
         for start, end in entry.ranges:
@@ -993,7 +1028,7 @@ class Care:
             error = err
             raise
         finally:
-            await self._finish(copy, error)
+            await self.finish(copy, error)
         return f"{_amount(count)} übernommen."
 
     # --- missing attributes -------------------------------------------------
@@ -1317,15 +1352,21 @@ class Care:
     async def _run_condense(self, job: Job, data: dict[str, Any]) -> str:
         plan = self._plan_condense(data)
         group = f"condense-{time.time_ns()}"
-        job.total = len(plan.entities)
         before = after = 0
         done: list[Entry] = []
+        amounts = [await self._old_values(x, 0, plan) for x in plan.entities]
+        job.total = sum(amounts)
+        over = 0
         try:
-            for entity_id in plan.entities:
-                old, new, entry = await self._condense(entity_id, 0, plan, group)
+            for i, entity_id in enumerate(plan.entities):
+                show = self._steps_of(job, entity_id, i, len(plan.entities))
+                old, new, entry = await self._condense(
+                    entity_id, 0, plan, group, job, show
+                )
                 before, after = before + old, after + new
                 done += [entry] if entry else []
-                job.done += 1
+                over += amounts[i]
+                job.done = over
         except (Exception, Cancelled):
             await self._take_back(done)
             raise
@@ -1348,14 +1389,46 @@ class Care:
             )
         return _shrunk(before, after)
 
+    def _steps_of(
+        self, job: Job, entity_id: str, number: int, count: int
+    ) -> Callable[[int], None]:
+        """Shows where a job is: which one of several, and the month."""
+        name = f"{self._service.name(entity_id)}, {number + 1} von {count}"
+
+        def show(ts: int) -> None:
+            month = time.strftime("%m.%Y", time.localtime(ts / SECOND))
+            job.step = f"{name}, {month}" if count > 1 else month
+
+        if count > 1:
+            job.step = name
+        return show
+
+    async def _old_values(self, entity_id: str, start: int, plan: _Condensing) -> int:
+        """Values that a job has to go through."""
+        name = self._service.settings.measurement(entity_id)
+        names = [FIELD_VALUE]
+        if plan.equal:
+            types = await self.patiently(self._influx.fields, name)
+            names = [x for x in MAIN if x in types] or names
+        count = self._influx.count
+        return await self.patiently(count, name, names, start, plan.end - 1)
+
     async def _take_back(self, done: list[Entry]) -> None:
         """All or nothing, also with several entities."""
+        if done and self.working:
+            self.job.step = "Alles kommt zurück"
         for entry in reversed(done):
             self._service.journal.mark_interrupted(entry)
             await self.restore(entry)
 
     async def _condense(
-        self, entity_id: str, start: int, plan: _Condensing, group: str
+        self,
+        entity_id: str,
+        start: int,
+        plan: _Condensing,
+        group: str,
+        job: Job,
+        show: Callable[[int], None],
     ) -> tuple[int, int, Entry | None]:
         """Condense one measurement week by week."""
         influx, end, seconds = self._influx, plan.end, plan.seconds
@@ -1376,6 +1449,7 @@ class Care:
         try:
             while begin < end:
                 self.check()
+                show(begin)
                 until = min((begin // WEEK_NS + 1) * WEEK_NS, end)
                 old = await self.patiently(influx.count, name, names, begin, until - 1)
                 if not old:
@@ -1397,8 +1471,9 @@ class Care:
                             influx.points, name, until - CARRY_NS, until - 1
                         )
                     )
+                    job.done += old
                 else:
-                    old, new = await self._condense_week(copy, reducer, begin, until)
+                    old, new = await self._condense_week(copy, reducer, begin, until, job)
                     before, after = before + old, after + new
                 begin = until
         except BaseException as err:
@@ -1407,13 +1482,18 @@ class Care:
         finally:
             if copy.entry.ranges:
                 copy.entry.count = before
-                await self._finish(copy, error)
+                await self.finish(copy, error)
             else:
                 copy.abort()
         return before, after, copy.entry if copy.entry.ranges else None
 
     async def _condense_week(
-        self, copy: JournalWriter, reducer: Condenser | Thinner, start: int, end: int
+        self,
+        copy: JournalWriter,
+        reducer: Condenser | Thinner,
+        start: int,
+        end: int,
+        job: Job,
     ) -> tuple[int, int]:
         influx, name = self._influx, copy.entry.measurement
         self._space()
@@ -1422,6 +1502,7 @@ class Care:
             self.check()
             await asyncio.to_thread(copy.add, points)
             reducer.add(points)
+            job.done += len(points)
         before = reducer.before
         result = reducer.take()
         if len(result) < before:
@@ -1450,22 +1531,30 @@ class Care:
     async def _run_rules(self, job: Job, _: dict[str, Any]) -> str:
         group = f"condense-{time.time_ns()}"
         rules = [x for x in self.condense_rules() if x["id"] in self._service.loggers]
-        job.total = len(rules)
-        before = after = 0
+        plans = []
         for rule in rules:
             days, start = rule["days"], rule["done"]
             equal = rule.get("method") == "equal"
             end = self._end(days, rule["seconds"], equal)
             if end - start >= (WEEK_NS if days >= 30 else DAY_NS):
                 plan = _Condensing([rule["id"]], days, rule["seconds"], end, equal)
-                old, new, entry = await self._condense(rule["id"], start, plan, group)
-                before, after = before + old, after + new
-                job.entry = entry.id if entry else job.entry
-                record = self._service.settings.entity(rule["id"])
-                if "condense" in record:
-                    record["condense"]["done"] = end
-                self._service.settings.save()
-            job.done += 1
+                plans.append((rule["id"], start, plan))
+        amounts = [await self._old_values(*each) for each in plans]
+        job.total = sum(amounts)
+        before = after = over = 0
+        for i, (entity_id, start, plan) in enumerate(plans):
+            show = self._steps_of(job, entity_id, i, len(plans))
+            old, new, entry = await self._condense(
+                entity_id, start, plan, group, job, show
+            )
+            before, after = before + old, after + new
+            job.entry = entry.id if entry else job.entry
+            record = self._service.settings.entity(entity_id)
+            if "condense" in record:
+                record["condense"]["done"] = plan.end
+            self._service.settings.save()
+            over += amounts[i]
+            job.done = over
         if not before:
             return "Es gab noch nichts zu verdichten."
         return _shrunk(before, after)
@@ -1722,7 +1811,7 @@ class Care:
             raise
         finally:
             if copy.entry.ranges:
-                await self._finish(copy, error)
+                await self.finish(copy, error)
             else:
                 copy.abort()
         if not count and job:
@@ -2035,15 +2124,22 @@ class Care:
     async def _run_steps(self, job: Job, data: dict[str, Any]) -> str:
         plan = await self._plan_steps(data)
         names = [self._service.settings.measurement(x) for x in plan.entities]
+        job.step = "Ausfälle suchen"
         outages = await self._find_outages(names, fresh=True) or []
         group = f"steps-{time.time_ns()}"
-        job.total = len(names)
+        amounts = []
+        for name in names:
+            counts = await self.patiently(self._influx.counts, name, 0, plan.end)
+            amounts.append(max((counts.get(x, 0) for x in MAIN), default=0))
+        job.total, over = sum(amounts), 0
         done: list[Entry] = []
         try:
-            for name in names:
-                entry = await self._add_steps(name, plan, outages, group)
+            for i, name in enumerate(names):
+                show = self._steps_of(job, plan.entities[i], i, len(names))
+                entry = await self._add_steps(name, plan, outages, group, job, show)
                 done += [entry] if entry else []
-                job.done += 1
+                over += amounts[i]
+                job.done = over
         except (Exception, Cancelled):
             await self._take_back(done)
             raise
@@ -2053,7 +2149,13 @@ class Care:
         return f"{_amount(sum(entry.count for entry in done))} ergänzt."
 
     async def _add_steps(
-        self, name: str, plan: _Stepping, outages: list[Gap], group: str
+        self,
+        name: str,
+        plan: _Stepping,
+        outages: list[Gap],
+        group: str,
+        job: Job,
+        show: Callable[[int], None],
     ) -> Entry | None:
         """Add what is missing in one measurement, existing points stay untouched."""
         stepper = Stepper(plan.seconds, outages)
@@ -2064,6 +2166,8 @@ class Care:
         try:
             async for points in self._influx.iter_points(name, 0, plan.end):
                 self.check()
+                show(points[0].ts)
+                job.done += len(points)
                 new = stepper.add(points)
                 if (first := next(new, None)) is None:
                     joined = False
@@ -2082,7 +2186,7 @@ class Care:
         finally:
             if entry.ranges:
                 entry.count = stepper.steps + stepper.repeated
-                await self._finish(copy, error)
+                await self.finish(copy, error)
             else:
                 copy.abort()
         return entry if entry.ranges else None
@@ -2178,7 +2282,7 @@ class Care:
     async def measurements(self) -> list[dict[str, Any]]:
         """Everything in the database, with the entity that writes there."""
         writers = {x.measurement: key for key, x in self._service.loggers.items()}
-        newest = await self._influx.newest()
+        newest = await self._service.find_foreign()
         copies = self.copies.visible()
         return sorted(
             (
@@ -2187,6 +2291,8 @@ class Care:
                     "last": str(ts),
                     "entity": writers.get(name),
                     "copy": name in copies,
+                    # Somebody else writes, it is not unused
+                    "foreign": name in self._service.foreign,
                     "keep": name in self._service.settings.keep,
                 }
                 for name, ts in newest.items()
@@ -2221,7 +2327,14 @@ class Care:
         free = shutil.disk_usage(self._data).free
         return {
             "count": count,
-            "names": [{"name": name, "count": number} for name, number in plan],
+            "names": [
+                {
+                    "name": name,
+                    "count": number,
+                    "foreign": name in self._service.foreign,
+                }
+                for name, number in plan
+            ],
             "space": count * BYTES_PER_POINT < free - SPACE_LEFT,
         }
 
@@ -2270,7 +2383,7 @@ class Care:
                 raise
             finally:
                 if copy.entry.ranges:
-                    await self._finish(copy, error)
+                    await self.finish(copy, error)
                 else:
                     copy.abort()
             self.copies.dropped(name, backup=bool(copy.entry.ranges))

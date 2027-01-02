@@ -323,7 +323,8 @@ function rulesPart(d) {
     effective === "bool" ? el("p", { class: "warn" }, "Neue Werte kommen in das eigene Feld value_bool. Grafana-Abfragen auf value sehen sie nicht, und Mittelwerte gehen mit true/false nicht.")
       : effective === "text" ? el("p", { class: "warn" }, "Grafana-Abfragen auf value sehen neue Werte dann nicht mehr.") : null,
     bypassed(d).length && state.status?.twin && d.on ? el("p", { class: "warn" }, `Home Assistant schreibt noch selbst in diese Datenbank. Steht diese Entität auch dort auf der Liste, ${bypassed(d).length === 1 ? "wirkt" : "wirken"} nicht: ${bypassed(d).join(", ")}.`) : null,
-    el("p", { class: "hint wrap" }, "Geschrieben wird: ", el("code", {}, written || "nichts, zurzeit kein Wert")),
+    d.writer ? el("p", { class: "warn" }, d.writer === "ha" ? "Hier ausgeschaltet, Home Assistant schreibt diese Entität aber weiter in diese Datenbank. Abstellen lässt sich das nur dort, in der InfluxDB-Integration." : "Hier ausgeschaltet, diese Messreihe bekommt aber noch Werte von jemand anderem.") : null,
+    el("p", { class: "hint wrap" }, d.on || d.copy ? "Geschrieben wird: " : "Eingeschaltet würde geschrieben: ", el("code", {}, written || "nichts, zurzeit kein Wert")),
     Object.keys(d.rules).some((key) => key !== "attributes") ? el("div", { class: "foot" }, button("Alles auf Vorgabe", () => put(d, ({ rules }) => ({ rules: rules.attributes ? { attributes: rules.attributes } : {} })))) : null);
 }
 
@@ -407,6 +408,7 @@ function carePart(d) {
     !number && (d.mappable || d.date) ? row("Zahlen zu Texten", "Für alle gespeicherten Werte", null, { icon: "tune", go: () => openJob("map", { entity: d.id }) }) : null,
     d.unit || d.state_class ? null : row("Stufen ergänzen", "Alte Zustände ohne schräge Linien", null, { icon: "stairs", go: () => openJob("steps", { entity: d.id }) }),
     number ? row("Ausreißer suchen", "Unmögliche Werte finden", null, { icon: "chart-scatter-plot", go: () => openJob("outliers", { entity: d.id }) }) : null,
+    d.state_class && !d.copy ? row("In HA-Statistik schreiben", "Ältere Stundenwerte für Dashboards", null, { icon: "chart-timeline-variant", go: () => openJob("export", { entity: d.id }) }) : null,
     row("Zeitraum ändern", "Löschen, setzen oder umrechnen", null, { icon: "pencil-outline", go: () => openJob("change", { entity: d.id, from: state.from, to: state.to, field: state.field }) }),
     row("Messreihe kopieren", "Zum gefahrlosen Ausprobieren", null, { icon: "content-copy", go: () => openJob("copy", { measurement: d.measurement }) }),
     d.copy ? null : row("Messreihe löschen", "Alle Werte und den Namen", null, { icon: "delete-outline", go: () => openJob("drop", { names: [d.measurement] }) }),
@@ -416,10 +418,12 @@ function carePart(d) {
 }
 
 const ACTIONS = { delete: "gelöscht", correct: "korrigiert", numbers: "mit neuer Zahl", map: "mit neuer Zahl", fill: "ergänzt", steps: "ergänzt", import: "übernommen", condense: "verdichtet", outliers: "Ausreißer entfernt", change: "geändert", drop: "gelöscht, ganze Messreihe" };
+// Everything else counts values
+const HOURS = { export: "nach Home Assistant" };
 
 export function journalRow(entry, { name } = {}) {
   const from = formatTime(nsToMs(entry.start)), to = formatTime(nsToMs(entry.end));
-  const what = `${amount(entry.count)} ${ACTIONS[entry.action] ?? "geändert"}`;
+  const what = HOURS[entry.action] ? `${formatNumber(entry.count)} ${entry.count === 1 ? "Stunde" : "Stunden"} ${HOURS[entry.action]}` : `${amount(entry.count)} ${ACTIONS[entry.action] ?? "geändert"}`;
   const about = [name, entry.note, from === to ? `Wert vom ${from}` : `${from.slice(0, 10)} bis ${to.slice(0, 10)}`].filter(Boolean).join(", ");
   return row(entry.state === "interrupted" ? `${what}, unterbrochen` : what, [about, el("br"), formatTime(entry.at * 1000).slice(0, 16)],
     button("Rückgängig", () => undo(entry.id)), { cls: "log" });

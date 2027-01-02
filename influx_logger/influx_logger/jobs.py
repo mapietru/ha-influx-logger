@@ -36,6 +36,11 @@ class Job:
     state: str = WAITING
     done: int = 0
     total: int = 0
+    # What is counted
+    unit: str = "Werte"
+    # What it does right now, and what it is waiting for
+    step: str = ""
+    waits: str = ""
     text: str = ""
     error: str = ""
     # Entry of the log, for undo
@@ -146,6 +151,7 @@ class Queue:
             finally:
                 # Also when the app stops, the next start tells about it
                 job.ended = time.time()
+                job.step = job.waits = ""
                 self._data.pop(job.id, None)
             if waiting := self.waiting:
                 self._begin(waiting[0])
